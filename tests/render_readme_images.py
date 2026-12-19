@@ -18,7 +18,10 @@ from build_review_html import RIVER  # noqa: E402
 from tests.test_review_browser_f6 import browser_executable, sync_playwright  # noqa: E402
 
 
-DIMENSIONS = {"hero.webp": (1440, 620), "review-desktop.webp": (1440, 960), "review-mobile.webp": (780, 1688)}
+DIMENSIONS = {
+    "hero.webp": (1440, 620), "review-desktop.webp": (1440, 960),
+    "review-mobile.webp": (780, 1688), "workflow.webp": (1660, 860),
+}
 MAX_BYTES = 2 * 1024 * 1024
 
 

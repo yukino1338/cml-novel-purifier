@@ -1,8 +1,12 @@
 # CML Novel Purifier · 中文小说去广告
 
+[![CI](https://github.com/yukino1338/cml-novel-purifier/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/yukino1338/cml-novel-purifier/actions/workflows/ci.yml)　[下载最新版本](https://github.com/yukino1338/cml-novel-purifier/releases/latest) · [工作原理](#给-agent-和开发者)
+
 **给 AI 一本 TXT，拿回一份可以直接读的清洗稿。** 助手逐处核对广告和水印，本地脚本只改证据充分的位置。保留原书、分段和作者原话。默认由助手完成判断，你不用翻几百条疑似广告。
 
 ![原创样本《江渡》清洗前后。独立的更新提示被移除，写在证物纸条上的同一句话得到保留](docs/images/hero.webp)
+
+图中的《江渡》是专为测试写的短篇。另用两部长篇小说实测，助手独立完成了清洗，分别去掉 421 行和 139 行广告及水印。两份清洗稿都与核对过的参考稿逐字节一致。这两本书也用于改进规则，结果仅代表这次测试。
 
 ## 第一次用，复制这段话
 
@@ -85,6 +89,14 @@ https://github.com/yukino1338/cml-novel-purifier.git
 
 ## 给 Agent 和开发者
 
+![从原书到清洗稿。本机留存原书，AI 提取线索并逐处读上下文，脚本核验范围、重放与复扫。新线索回原稿复查，风险未解除就暂停交付。](docs/images/workflow.webp)
+
+`scripts/workflow.py` 用 JSON 回执驱动整个流程。脚本负责定位和写入，Agent 负责判断一句话在故事里的作用。
+
+1. **接收原稿。** `start` 留存原始字节，识别编码并定位章节。Agent 根据抽样完成 `profile` 和 `discover`，标出人物、组织和本书特有的推广线索。
+2. **逐处判断。** `review` 展示每处原文和前后文。线索不够时，`context` 可以向两侧各扩读 800 字、按章分页或对照其他出现位置。同句用途不同，先用 `split` 拆分，再用当前令牌 `submit`。
+3. **验证交付。** 脚本核对原文位置、删除依据和允许修改的范围，重放改动并独立复扫。发现新线索时回到工作稿重新判断。只有 `receipt.status=completed` 时才把 `primary_output` 当作本次清洗稿。中断后用 `status` 查询、`resume` 接续。
+
 - [Skill 执行入口](SKILL.md) · [判断指南](references/judgment-guide.md) · [广告证据](references/ad-patterns.md)
 - [输入、编码与保真](references/text-input-contract.md) · [性能复现](references/performance.md) · [独立评测协议](references/forward-evidence-protocol.md)
 
@@ -103,7 +115,7 @@ python scripts/workflow.py start --help
 python scripts/workflow.py resume --help
 ```
 
-通过回执定位工作区。按任务给出的令牌和逐页上下文写 `submit` 回复，用户选择通过 `import-review` 导入，`status` 查状态，`resume` 从当前有效阶段继续。默认输出 TXT。增加 EPUB 传 `--format txt --format epub`，只要 EPUB 传 `--format epub`，只要 Markdown 传 `--format markdown`。每个终态使用自身的 `receipt`。
+用 `import-review` 导入读者的复核请求。默认输出 TXT。增加 EPUB 传 `--format txt --format epub`，只要 EPUB 传 `--format epub`，只要 Markdown 传 `--format markdown`。
 
 ```bash
 python -m pip install -r requirements-dev.txt
@@ -120,7 +132,7 @@ python scripts/check_release.py
 
 </details>
 
-文中的《江渡》是原创测试短文。插图对照和页面来自真实脚本、合成样本与固定判断。它们能复现处理流程。正式独立模型评测尚未完成，不能据此推算真实小说的准确率。另附[窄窗口预览](docs/images/review-mobile.webp)。
+插图对照和页面由合成样本及固定判断生成，可用上面的命令复验。正式独立模型评测尚未完成。另附[窄窗口预览](docs/images/review-mobile.webp)。
 
 ## 数据、用途和许可
 

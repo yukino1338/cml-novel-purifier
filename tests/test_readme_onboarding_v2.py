@@ -116,7 +116,12 @@ class ReadmeOnboardingV2Tests(unittest.TestCase):
             self.assertIn(phrase, prompt)
         self.assertNotIn("<", prompt)
         images = set(re.findall(r"docs/images/[\w-]+\.webp", readme))
-        self.assertEqual(images, {"docs/images/hero.webp", "docs/images/review-desktop.webp", "docs/images/review-mobile.webp"})
+        self.assertEqual(images, {
+            "docs/images/hero.webp", "docs/images/review-desktop.webp",
+            "docs/images/review-mobile.webp", "docs/images/workflow.webp",
+        })
+        self.assertIn("actions/workflows/ci.yml/badge.svg?branch=main", readme)
+        self.assertIn("releases/latest", readme)
         for url in re.findall(r"\[[^]]+\]\(([^)]+)\)", readme) + sorted(images):
             if ":" not in url and not url.startswith("#"):
                 self.assertTrue((ROOT / url).is_file(), url)
