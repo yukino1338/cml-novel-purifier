@@ -5,7 +5,10 @@ import json
 from pathlib import Path
 
 from verify import REQUIRED_VERIFY_CHECKS, VERIFY_RULE_VERSION
+import ad_review_protocol
+import residual_audit
 import scan_identity
+from tests.support_formal_ads import write_test_review_pages
 
 
 def bind_passed_attestation(workspace: Path) -> dict:
@@ -32,6 +35,23 @@ def bind_passed_attestation(workspace: Path) -> dict:
         "profile": "meta/book_profile.json",
         **profile_identity,
     }
+    protocol_identity = scan_identity.build_review_protocol_identity(
+        target_page_bytes=ad_review_protocol.TARGET_PAGE_BYTES,
+        hard_page_bytes=ad_review_protocol.HARD_PAGE_BYTES,
+    )
+    current_text = current_path.read_bytes().decode("utf-8")
+    projection = ad_review_protocol.build_review_projection([], [], current_text, {
+        "scan_id": scan_id, "candidate_set_sha256": scan_identity.candidate_set_sha256([]),
+        **runtime_identity, "review_protocol_identity": protocol_identity,
+        "review_protocol_identity_sha256": ad_review_protocol.canonical_sha256(protocol_identity),
+    })
+    for name, content in ad_review_protocol.projection_artifacts(projection).items():
+        path = workspace / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    write_test_review_pages(workspace, [])
+    bundle_sha = ad_review_protocol.review_bundle_sha256(workspace)
+    residual = residual_audit.scan_lines(current_text)
     checks = [
         {"name": name, "passed": True}
         for name in sorted(REQUIRED_VERIFY_CHECKS)
@@ -53,6 +73,8 @@ def bind_passed_attestation(workspace: Path) -> dict:
         "decision_sha256": decision_sha256,
         "formal_run_id": formal_run_id,
         "formal_report_sha256": formal_report_sha256,
+        "review_bundle_sha256": bundle_sha,
+        "independent_residual_sha256": scan_identity.canonical_json_sha256(residual),
         "scan_id": scan_id,
         "candidate_set_sha256": candidate_set_sha256,
         **runtime_identity,
@@ -62,7 +84,8 @@ def bind_passed_attestation(workspace: Path) -> dict:
     report_path = workspace / "report/verify_report.json"
     report_path.write_text(
         json.dumps(
-            {"status": "passed", "warnings": [], "checks": checks, "attestation": attestation},
+            {"status": "passed", "warnings": [], "checks": checks, "attestation": attestation,
+             "independent_residual_scan": residual},
             ensure_ascii=False,
             indent=2,
         )
@@ -90,6 +113,7 @@ def bind_passed_attestation(workspace: Path) -> dict:
         "decision_sha256": decision_sha256,
         "formal_run_id": formal_run_id,
         "formal_report_sha256": formal_report_sha256,
+        "review_bundle_sha256": bundle_sha,
         "scan_id": scan_id,
         "candidate_set_sha256": candidate_set_sha256,
         **runtime_identity,

@@ -5,6 +5,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+from tests.support_formal_ads import write_test_review_pages
 from unittest import mock
 
 
@@ -182,6 +184,7 @@ class CandidateTransactionsF1Tests(unittest.TestCase):
                         "meta/book_profile.json",
                         False,
                     )
+                    write_test_review_pages(workspace, [review])
                 output = self.write_old(workspace, output_value, b'{"old":"decision"}\n')
                 report = self.write_old(workspace, report_value, b'{"old":"report"}\n')
                 paths = [output, report]

@@ -233,6 +233,7 @@ class ScanIdentityF2Tests(unittest.TestCase):
                     "scripts/ad_decision_policy.py",
                     "scripts/ad_review_protocol.py",
                     "scripts/ad_rules.py",
+                    "scripts/ad_watermarks.py",
                     "scripts/book_profile.py",
                     "scripts/make_ad_decisions.py",
                 ]

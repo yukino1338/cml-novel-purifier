@@ -2,6 +2,7 @@
 branch = true
 relative_files = true
 source = ["scripts"]
+patch = ["subprocess"]
 
 [tool.coverage.json]
 output = "coverage.json"

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +25,10 @@ def _is_relative_to(path: Path, parent: Path) -> bool:
 
 
 def run(job_root: Path) -> dict[str, Any]:
-    root = Path(job_root).resolve(strict=False)
+    supplied = Path(job_root).absolute()
+    root = supplied.resolve(strict=False)
+    if supplied != root:
+        raise ValueError("job root cannot redirect through a link")
     public_root = SKILL_PUBLIC_ROOT.resolve(strict=False)
     if root == root.parent:
         raise ValueError("job root cannot be a filesystem root")
@@ -37,7 +42,9 @@ def run(job_root: Path) -> dict[str, Any]:
     input_dir = root / JOB_INPUT_DIR_NAME
     result_dir = root / JOB_RESULT_DIR_NAME
     workspace_root = root / JOB_INTERNAL_DIR_NAME / JOB_WORKSPACES_DIR_NAME
-    for path in (input_dir, result_dir, workspace_root):
+    for path in (input_dir, result_dir, workspace_root.parent, workspace_root):
+        if path.resolve(strict=False) != path:
+            raise ValueError("job-root area cannot redirect through a link")
         if path.exists() and not path.is_dir():
             raise ValueError(f"job-root area is not a directory: {path}")
 
@@ -51,6 +58,23 @@ def run(job_root: Path) -> dict[str, Any]:
         "result_dir": str(result_dir),
         "workspace_root": str(workspace_root),
     }
+
+
+def list_inputs(job_root: Path) -> tuple[Path, list[Path]]:
+    """List only direct regular TXT entries after the host receives confirmation."""
+    directory = job_root / JOB_INPUT_DIR_NAME
+    if directory.resolve(strict=True) != directory or directory.is_relative_to(SKILL_PUBLIC_ROOT):
+        raise ValueError("input directory must be the local job input area")
+    files = []
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            if Path(entry.name).suffix.casefold() != ".txt":
+                continue
+            metadata = entry.stat(follow_symlinks=False)
+            attributes = getattr(metadata, "st_file_attributes", 0)
+            if stat.S_ISREG(metadata.st_mode) and not attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0):
+                files.append(directory / entry.name)
+    return directory, sorted(files, key=lambda path: (path.name.casefold(), path.name))
 
 
 def main() -> None:

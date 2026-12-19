@@ -31,8 +31,11 @@ EXPECTED_CRITICAL_MODULE_THRESHOLDS = {
     "scripts/export_outputs.py": (95.0, 90.0),
     "scripts/rollback.py": (95.0, 90.0),
     "scripts/scan_ads.py": (90.0, 85.0),
+    "scripts/ad_decision_policy.py": (88.0, 75.0),
     "scripts/make_ad_decisions.py": (75.0, 65.0),
     "scripts/build_review_html.py": (85.0, 75.0),
+    "scripts/workflow.py": (80.0, 65.0),
+    "scripts/residual_audit.py": (90.0, 75.0),
 }
 CRITICAL_MODULES = tuple(
     Path(path).stem for path in EXPECTED_CRITICAL_MODULE_THRESHOLDS
@@ -259,34 +262,14 @@ class CoverageGateF8Tests(unittest.TestCase):
 
 
 class ReleaseGateF8Tests(unittest.TestCase):
-    def test_skill_routes_keep_basis_detail_to_one_compiler_contract(self) -> None:
+    def test_current_review_protocol_is_documented_through_skill_reference(self) -> None:
         skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
-        guide = (ROOT / "references" / "judgment-guide.md").read_text(
-            encoding="utf-8"
-        )
+        guide = (ROOT / "references/judgment-guide.md").read_text(encoding="utf-8")
         self.assertIn("references/judgment-guide.md", skill)
-        self.assertIn("all detailed verdict, `keep_basis`", skill)
-        required = (
-            "An ordinary `keep` may omit `keep_basis`.",
-            '"cml.keep-basis.v1"',
-            "`narrative_context`, `plot_dependency`, and `rule_false_positive`",
-            "cover every saved occurrence exactly once",
-            "canonical coverage hash",
-            "must not carry a basis",
-            "never infers one from `reason` or `note`",
-            "each final range and text hash once",
-            "supported audited escape",
-        )
-        for fragment in required:
-            with self.subTest(fragment=fragment):
-                self.assertIn(fragment, guide)
-        for detail in (
-            "automatic_delete_gate",
-            "family_similarity",
-            '"rule_false_positive"',
-        ):
-            with self.subTest(no_duplicate=detail):
-                self.assertNotIn(detail, skill)
+        self.assertIn('"schema":"cml.reply.v2"', guide)
+        self.assertIn('"basis_type":"plot_dependency"', guide)
+        self.assertIn('"action":"split"', guide)
+        self.assertNotIn("ads_agent_reviews.jsonl", skill + guide)
 
     def make_release_root(self, root: Path) -> None:
         (root / "agents").mkdir()
@@ -419,7 +402,9 @@ class ReleaseGateF8Tests(unittest.TestCase):
         self.assertEqual(browser["env"]["CML_REQUIRE_BROWSER_TESTS"], "1")
         browser_runs = [step.get("run") for step in browser["steps"] if "run" in step]
         self.assertIn("python -m playwright install --with-deps chromium", browser_runs)
-        self.assertIn("python -m unittest tests.test_review_browser_f6", browser_runs)
+        self.assertIn("python -m unittest tests.test_review_browser_f6 tests.test_review_experience_v2", browser_runs)
+        quality_runs = [step.get("run") for step in jobs["quality"]["steps"] if "run" in step]
+        self.assertIn("python -m coverage combine", quality_runs)
         for name, job in jobs.items():
             if name == "browser":
                 continue

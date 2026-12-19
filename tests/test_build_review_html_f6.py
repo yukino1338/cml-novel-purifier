@@ -79,7 +79,7 @@ def workspace_item(name: str, state: str, **summary_overrides: int) -> dict[str,
 
 
 class ReviewPageF6Tests(unittest.TestCase):
-    def test_review_payload_v2_binds_state_and_uses_python_delete_eligibility(self) -> None:
+    def test_review_payload_binds_state_and_uses_python_delete_eligibility(self) -> None:
         item = workspace_item("状态绑定", "needs-review", formal_uncertain=1)
         safe = review.review_candidate(
             Path("anonymous.cleanwork"),
@@ -94,11 +94,11 @@ class ReviewPageF6Tests(unittest.TestCase):
                     {
                         "anchor_id": "A-0001",
                         "offset": 10,
-                        "end": 22,
+                        "end": 10 + len("请访问 example.com 获取更新"),
                         "line": 7,
-                        "original": "example.com",
-                        "prefix": "请访问",
-                        "suffix": "获取更新",
+                        "original": "请访问 example.com 获取更新",
+                        "prefix": "",
+                        "suffix": "",
                         "chapter": {"index": 2, "title": "第二章 风起"},
                     }
                 ],
@@ -140,7 +140,7 @@ class ReviewPageF6Tests(unittest.TestCase):
 
         payload = review.build_review_payload(item)
 
-        self.assertEqual(payload["review_ui_schema"], 2)
+        self.assertEqual(payload["review_ui_schema"], 3)
         self.assertRegex(payload["review_state_id"], r"^[0-9a-f]{64}$")
         self.assertRegex(payload["workspace_identity"], r"^[0-9a-f]{64}$")
         first, second = payload["modules"]["ads"]["items"]
@@ -164,10 +164,11 @@ class ReviewPageF6Tests(unittest.TestCase):
                 "signals": ["url"],
                 "occurrence_count": 1,
                 "anchors_truncated": False,
-                "anchors": [{"anchor_id": "A-0003", "original": "example.com"}],
-                "sample": "example.com",
+                "anchors": [{"anchor_id": "A-0003", "offset": 0, "end": len("请访问 example.com 获取更新"),
+                             "original": "请访问 example.com 获取更新"}],
+                "sample": "请访问 example.com 获取更新",
             },
-            {"verdict": "uncertain", "protected_terms": ["作品专名"]},
+            {"verdict": "uncertain", "protected_terms": ["example.com"]},
             None,
             None,
         )
@@ -284,7 +285,8 @@ class ReviewPageF6Tests(unittest.TestCase):
 
         self.assertEqual([item["name"] for item in ordered], ["有阻止项.txt", "待处理.txt", "已完成.txt"])
         self.assertEqual([item["name"] for item in books], ["有阻止项.txt", "待处理.txt", "已完成.txt"])
-        self.assertIn("小说列表（风险优先）", page)
+        self.assertIn("还需处理", page)
+        self.assertIn("已完成", page)
         self.assertIn("books/", page)
         self.assertLess(page.index("有阻止项.txt"), page.index("待处理.txt"))
         self.assertLess(page.index("待处理.txt"), page.index("已完成.txt"))
@@ -419,7 +421,7 @@ class ReviewPageF6Tests(unittest.TestCase):
         self.assertIn("prefers-reduced-motion", page)
         self.assertIn(".status::before", page)
         self.assertIn("font-size: 16px", page)
-        self.assertIn("cml.review-request.v1", page)
+        self.assertIn("cml.review-request.v2", page)
         self.assertNotIn("<script src=", page)
         self.assertNotIn("<link rel=", page)
 

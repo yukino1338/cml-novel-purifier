@@ -10,6 +10,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
+from urllib.parse import unquote
 
 import yaml
 
@@ -254,20 +255,22 @@ class PublisherTests(unittest.TestCase):
             self.assertEqual(latest["latest_attempt"]["status"], "completed")
             self.assertEqual(latest["latest_success"], latest["latest_attempt"])
             start_html = start_path.read_text(encoding="utf-8")
+            self.assertEqual(Path(str(report["start_here"])), start_path)
             self.assertIn(str(Path(str(report["review"]))), start_html)
-            self.assertIn("打开复核页", start_html)
-            self.assertIn("打开清洗后文件", start_html)
-            self.assertIn("打开结果目录", start_html)
-            self.assertNotIn(f'href="{report["review"]}"', start_html)
-            self.assertTrue(latest["latest_attempt"]["links"]["review"])
+            links = latest["latest_attempt"]["links"]
+            for key, label in (("review", "查看改动"), ("primary_output", "打开清洗稿"), ("delivery_dir", "结果目录")):
+                with self.subTest(link=key):
+                    href = links[key]
+                    self.assertIn(f"href='{href}'>{label}</a>", start_html)
+                    self.assertEqual((start_path.parent / unquote(href)).resolve(), Path(str(report[key])).resolve())
             self.assertEqual(latest["latest_attempt"]["source_id"], latest_source_id)
             self.assertEqual(
                 latest["latest_attempt"]["artifacts"]["result"]["sha256"],
                 common.sha256_file(Path(str(report["result"]))),
             )
-            self.assertIn(latest["latest_attempt"]["delivery_id"], start_html)
             self.assertIn(latest["latest_attempt"]["created_at"], start_html)
-            self.assertIn("与最新尝试相同", start_html)
+            self.assertEqual(start_html.count("最新尝试"), 1)
+            self.assertNotIn("上次清洗稿", start_html)
 
     def test_blocked_publishes_review_and_result_without_reading_file_and_preserves_success(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -590,32 +593,13 @@ class PublisherTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, 1)
         self.assertEqual(json.loads(output.getvalue())["status"], "publisher_failed")
 
-    def test_skill_contract_requires_publisher_and_the_fixed_proactive_receipt(self) -> None:
+    def test_agent_metadata_points_to_the_workflow_skill(self) -> None:
         skill = (ROOT / "SKILL.md").read_text(encoding="utf-8")
-        agent = yaml.safe_load(
-            (ROOT / "agents/openai.yaml").read_text(encoding="utf-8")
-        )
+        agent = yaml.safe_load((ROOT / "agents/openai.yaml").read_text(encoding="utf-8"))
         self.assertEqual(set(agent), {"interface"})
-        self.assertEqual(
-            set(agent["interface"]),
-            {"display_name", "short_description", "default_prompt"},
-        )
-        agent_prompt = agent["interface"]["default_prompt"]
-        for text in (
-            "任何终态",
-            "python scripts/publish_result.py",
-            "状态：completed / needs_review / blocked / incomplete / report_only",
-            "复核页：<absolute review path>",
-            "清洗后文件：<absolute primary path 或“未生成”>",
-            "结果目录：<absolute delivery path>",
-            "实际格式：<txt / markdown / epub / 无>",
-            "原文与 v0：<unchanged / mismatch>",
-            "增加 Markdown 或 EPUB 时仍传 --format txt",
-            "只要 Markdown",
-        ):
-            self.assertIn(text, skill)
-        self.assertIn("实际格式", agent_prompt)
-        self.assertIn("source/v0", agent_prompt)
+        self.assertIn("$cml-novel-purifier", agent["interface"]["default_prompt"])
+        self.assertIn("scripts/workflow.py", skill)
+        self.assertIn("receipt", skill)
 
 
 if __name__ == "__main__":

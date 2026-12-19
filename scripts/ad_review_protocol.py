@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+from bisect import bisect_right
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Mapping
 
 import ad_decision_policy
+import ad_watermarks
 
 
 REVIEW_PAGE_SCHEMA = "cml.ad-review-page.v1"
@@ -47,7 +49,7 @@ def canonical_sha256(value: Any) -> str:
 
 
 def json_file_bytes(value: Any) -> bytes:
-    return (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    return (json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
 
 
 def jsonl_bytes(records: list[dict[str, Any]]) -> bytes:
@@ -205,7 +207,10 @@ def _shape(candidate: Mapping[str, Any], draft: Mapping[str, Any]) -> dict[str, 
     }
 
 
-def _delete_exact_allowed(candidate: Mapping[str, Any], draft: Mapping[str, Any]) -> tuple[bool, list[str]]:
+def _delete_exact_allowed(
+    candidate: Mapping[str, Any], draft: Mapping[str, Any],
+    eligibility: Mapping[str, Any] | None = None,
+) -> tuple[bool, list[str]]:
     blockers: list[str] = []
     anchors = candidate.get("anchors")
     occurrence_count = candidate.get("occurrence_count")
@@ -216,15 +221,16 @@ def _delete_exact_allowed(candidate: Mapping[str, Any], draft: Mapping[str, Any]
         if isinstance(item, Mapping) and item.get("type") == "automatic_delete_gate"
     ] if isinstance(evidence, list) else []
     segment_plan = candidate.get("edit_plan")
+    if eligibility is None:
+        eligibility = ad_decision_policy.delete_eligibility(
+            dict(candidate), protected_terms=draft.get("protected_terms", ()),
+        )
+    blockers.extend(
+        eligibility["segment_delete_blockers"] if segment_plan else eligibility["delete_blockers"]
+    )
     segment_allowed = False
     if isinstance(candidate, dict) and segment_plan is not None:
-        eligibility = ad_decision_policy.delete_eligibility(
-            candidate,
-            protection_conflict=bool(draft.get("protected_terms")),
-        )
         segment_allowed = bool(eligibility["segment_delete_allowed"])
-        if not segment_allowed:
-            blockers.extend(eligibility["segment_delete_blockers"])
         if draft.get("splice_strategy") != "exact_segment":
             blockers.append("splice_strategy_invalid")
         plan_id = segment_plan.get("edit_plan_id") if isinstance(segment_plan, Mapping) else None
@@ -260,7 +266,8 @@ def _delete_exact_allowed(candidate: Mapping[str, Any], draft: Mapping[str, Any]
 
 
 def build_review_groups(
-    candidates: list[dict[str, Any]], drafts: list[dict[str, Any]]
+    candidates: list[dict[str, Any]], drafts: list[dict[str, Any]],
+    *, eligibility_by_candidate: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     if len(candidates) != len(drafts):
         raise ReviewProtocolError("review groups require one draft per candidate")
@@ -268,7 +275,9 @@ def build_review_groups(
     for candidate, draft in zip(candidates, drafts):
         if candidate.get("candidate_id") != draft.get("candidate_id"):
             raise ReviewProtocolError("review group candidate and draft order differ")
-        delete_allowed, blockers = _delete_exact_allowed(candidate, draft)
+        delete_allowed, blockers = _delete_exact_allowed(
+            candidate, draft, (eligibility_by_candidate or {}).get(candidate["candidate_id"]),
+        )
         if delete_allowed:
             group_kind = "delete_exact"
             key_payload = {"kind": group_kind, "shape": _shape(candidate, draft)}
@@ -346,6 +355,7 @@ def _record(
     group_id: str,
     *,
     formal_conflict: bool,
+    can_request_delete: bool,
 ) -> dict[str, Any]:
     signals = candidate.get("signals")
     signal_values = (
@@ -356,11 +366,10 @@ def _record(
     segment_identity: dict[str, Any] | None = None
     edit_plan = candidate.get("edit_plan")
     if isinstance(edit_plan, dict):
-        normalized_plan = ad_decision_policy.normalize_edit_plan(edit_plan, candidate)
         segment_identity = {
-            "schema": normalized_plan["schema"],
-            "edit_plan_id": normalized_plan["edit_plan_id"],
-            "occurrence_coverage_sha256": normalized_plan[
+            "schema": edit_plan["schema"],
+            "edit_plan_id": edit_plan["edit_plan_id"],
+            "occurrence_coverage_sha256": edit_plan[
                 "occurrence_coverage_sha256"
             ],
         }
@@ -375,6 +384,7 @@ def _record(
         "candidate_fingerprint": candidate["candidate_fingerprint"],
         "review_group_id": group_id,
         "system_suggestion": draft.get("verdict"),
+        "can_request_delete": can_request_delete,
         "risk": draft.get("risk") or candidate.get("risk_hint"),
         "segment_identity": segment_identity,
         "signals": signal_values,
@@ -432,6 +442,7 @@ def build_review_projection(
     identity: Mapping[str, Any],
     *,
     previous_formal: list[dict[str, Any]] | None = None,
+    protected_terms: list[str] | tuple[str, ...] = (),
     target_bytes: int = TARGET_PAGE_BYTES,
     hard_limit_bytes: int = HARD_PAGE_BYTES,
 ) -> dict[str, Any]:
@@ -447,7 +458,17 @@ def build_review_projection(
     identity_payload = _identity_payload(identity)
     if len(candidates) != len(drafts):
         raise ReviewProtocolError("review projection requires one draft per candidate")
-    groups = build_review_groups(candidates, drafts)
+    watermarks = ad_watermarks.detect(source_text)
+    eligibility_by_candidate = {
+        candidate["candidate_id"]: ad_decision_policy.delete_eligibility(
+            candidate, source_text=source_text, watermarks=watermarks,
+            protected_terms=protected_terms or draft.get("protected_terms", ()),
+        )
+        for candidate, draft in zip(candidates, drafts)
+    }
+    groups = build_review_groups(
+        candidates, drafts, eligibility_by_candidate=eligibility_by_candidate,
+    )
     group_by_candidate = {
         candidate_id: group["review_group_id"]
         for group in groups
@@ -468,10 +489,21 @@ def build_review_projection(
             raise ReviewProtocolError("review projection anchors are invalid")
         conflict = _wide_context(candidate, draft, prior.get(candidate["candidate_id"]))
         width = EXPANDED_CONTEXT_CHARS if conflict else CONTEXT_CHARS
+        if not conflict and anchors and all(anchor.get("offset") in watermarks for anchor in anchors):
+            # Show both seams of every independently reconstructed stamp.
+            # The host can still request the full paragraph or chapter.
+            width = 72
         occurrences = [
             _occurrence_projection(source_text, anchor, ordinal, width)
             for ordinal, anchor in enumerate(anchors, 1)
         ]
+        eligibility = eligibility_by_candidate[candidate["candidate_id"]]
+        for occurrence, facts in zip(occurrences, eligibility["occurrence_evidence"]):
+            if facts["blockers"]:
+                occurrence["delete_blockers"] = facts["blockers"]
+            if "layout_evidence" in facts:
+                occurrence["layout_evidence"] = facts["layout_evidence"]
+                occurrence["group_line"] = facts["group_line"]
         if candidate.get("edit_plan") is not None:
             previews = {
                 item["anchor_id"]: item
@@ -515,6 +547,13 @@ def build_review_projection(
     oversize_count = 0
     for candidate, draft, occurrences, conflict in projected:
         start = 0
+        eligibility = eligibility_by_candidate[candidate["candidate_id"]]
+        allowed = eligibility["segment_delete_allowed" if candidate.get("edit_plan") else "delete_allowed"]
+        # A page cannot hold more than its budget in occurrence bytes alone.
+        # Bound the search before serializing long repeated candidates.
+        cumulative = [0]
+        for occurrence in occurrences:
+            cumulative.append(cumulative[-1] + len(json_file_bytes(occurrence)))
         if not occurrences:
             records.append(
                 _record(
@@ -525,13 +564,12 @@ def build_review_projection(
                     0,
                     group_by_candidate[candidate["candidate_id"]],
                     formal_conflict=conflict,
+                    can_request_delete=False,
                 )
             )
         while start < len(occurrences):
-            best_end = start
-            end = start + 1
-            while end <= len(occurrences):
-                candidate_record = _record(
+            def make_record(end: int) -> dict[str, Any]:
+                return _record(
                     candidate,
                     draft,
                     occurrences,
@@ -539,67 +577,65 @@ def build_review_projection(
                     end,
                     group_by_candidate[candidate["candidate_id"]],
                     formal_conflict=conflict,
+                    can_request_delete=allowed,
                 )
-                probe = _page_payload(1, [candidate_record], identity_payload, projection_set_sha256)
-                if len(json_file_bytes(probe)) > target_bytes and best_end > start:
-                    break
-                if len(json_file_bytes(probe)) > hard_limit_bytes:
-                    break
-                best_end = end
-                end += 1
-            if best_end == start:
-                raw = _record(
-                    candidate,
-                    draft,
-                    occurrences,
-                    start,
-                    start + 1,
-                    group_by_candidate[candidate["candidate_id"]],
-                    formal_conflict=conflict,
-                )
-                size = len(json_file_bytes(_page_payload(1, [raw], identity_payload, projection_set_sha256)))
-                marker = _oversize_record(raw, size)
+
+            def record_page_size(record: dict[str, Any]) -> int:
+                return len(json_file_bytes(_page_payload(1, [record], identity_payload, projection_set_sha256)))
+
+            best_end = start + 1
+            best_record = make_record(best_end)
+            first_size = record_page_size(best_record)
+            if first_size > hard_limit_bytes:
+                marker = _oversize_record(best_record, first_size)
                 if len(json_file_bytes(_page_payload(1, [marker], identity_payload, projection_set_sha256))) > hard_limit_bytes:
                     raise ReviewProtocolError("review_record_oversize marker exceeds the hard page limit")
                 records.append(marker)
                 oversize_count += 1
-                start += 1
-            else:
-                records.append(
-                    _record(
-                        candidate,
-                        draft,
-                        occurrences,
-                        start,
-                        best_end,
-                        group_by_candidate[candidate["candidate_id"]],
-                        formal_conflict=conflict,
-                    )
-                )
                 start = best_end
+                continue
+            # The serialized size strictly increases when adding a record occurrence.
+            lo = start + 2
+            hi = bisect_right(cumulative, cumulative[start] + target_bytes) - 1
+            while lo <= hi:
+                end = (lo + hi) // 2
+                record = make_record(end)
+                if record_page_size(record) <= target_bytes:
+                    best_end, best_record = end, record
+                    lo = end + 1
+                else:
+                    hi = end - 1
+            records.append(best_record)
+            start = best_end
 
     pages: list[dict[str, Any]] = []
     page_records: list[dict[str, Any]] = []
+    empty_page_size = len(json_file_bytes(_page_payload(1, [], identity_payload, projection_set_sha256)))
+    records_size = 0
     for record in records:
-        probe = _page_payload(
-            len(pages) + 1,
-            [*page_records, record],
-            identity_payload,
-            projection_set_sha256,
-        )
-        if page_records and len(json_file_bytes(probe)) > target_bytes:
+        encoded = json_file_bytes(record)
+        record_size = len(encoded) - 1  # omit the file's trailing newline
+        separator_size = 1 if page_records else 0
+        size = empty_page_size + records_size + separator_size + record_size
+        if page_records and size > target_bytes:
             pages.append(_page_payload(len(pages) + 1, page_records, identity_payload, projection_set_sha256))
             page_records = []
-            probe = _page_payload(len(pages) + 1, [record], identity_payload, projection_set_sha256)
-        if len(json_file_bytes(probe)) > hard_limit_bytes:
+            records_size = 0
+            separator_size = 0
+            empty_page_size = len(json_file_bytes(_page_payload(len(pages) + 1, [], identity_payload, projection_set_sha256)))
+            size = empty_page_size + record_size
+        if size > hard_limit_bytes:
             raise ReviewProtocolError("review page exceeds the hard byte limit")
         page_records.append(record)
+        records_size += separator_size + record_size
     if page_records or not pages:
         pages.append(_page_payload(len(pages) + 1, page_records, identity_payload, projection_set_sha256))
 
     page_manifest: list[dict[str, Any]] = []
     for page in pages:
         encoded = json_file_bytes(page)
+        if len(encoded) > hard_limit_bytes:
+            raise ReviewProtocolError("review page exceeds the hard byte limit")
         candidates_on_page = sorted(
             {
                 str(record.get("candidate_id"))
@@ -717,6 +753,43 @@ def _compiler_review(record: Mapping[str, Any], candidate: Mapping[str, Any], ma
     return result
 
 
+def page_attestation(manifest: Mapping[str, Any], manifest_sha256: str, entry: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "record_type": "page_attestation", "schema": REVIEW_ATTESTATION_SCHEMA,
+        "page_number": entry["page_number"], "page_sha256": entry["sha256"],
+        "manifest_sha256": manifest_sha256, "projection_set_sha256": manifest["projection_set_sha256"],
+        "occurrence_coverage_sha256": entry["occurrence_coverage_sha256"],
+    }
+
+
+def review_bundle_sha256(workspace: Path) -> str:
+    """Bind every actual projection and response file, including empty review pages."""
+    workspace = workspace.resolve()
+    projection = (workspace / "candidates/ads_review_pages").resolve()
+    responses = (workspace / "decisions/ads_agent_reviews/pages").resolve()
+    if not projection.is_relative_to(workspace) or not responses.is_relative_to(workspace):
+        raise ReviewProtocolError("review directories escape the workspace")
+    manifest_path = projection / "manifest.json"
+    manifest = _load_json(manifest_path)
+    pages = manifest.get("pages")
+    if not isinstance(pages, list) or not pages:
+        raise ReviewProtocolError("current review projection has no pages")
+    expected = {f"page_{index:04d}.jsonl" for index in range(1, len(pages) + 1)}
+    if {path.name for path in responses.glob("*.jsonl")} != expected:
+        raise ReviewProtocolError("review page set is incomplete or has extras")
+    parts = [hashlib.sha256(manifest_path.read_bytes()).hexdigest()]
+    for index, entry in enumerate(pages, 1):
+        path = (workspace / entry["file"]).resolve()
+        response = (responses / f"page_{index:04d}.jsonl").resolve()
+        if not path.is_relative_to(projection) or response.parent != responses:
+            raise ReviewProtocolError("review page path escapes its bound directory")
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        if digest != entry["sha256"]:
+            raise ReviewProtocolError("review projection page hash drifted")
+        parts.extend((digest, hashlib.sha256(response.read_bytes()).hexdigest()))
+    return canonical_sha256(parts)
+
+
 def merge_review_pages(
     workspace: Path,
     candidates: list[dict[str, Any]],
@@ -802,6 +875,7 @@ def merge_review_pages(
 
     individual: dict[str, dict[str, Any]] = {}
     group_verdicts: dict[str, dict[str, Any]] = {}
+    conflicts: set[str] = set()
     seen_attestations: set[int] = set()
     projected_occurrences: list[dict[str, Any]] = []
     for expected_number, entry in enumerate(pages, 1):
@@ -866,22 +940,24 @@ def merge_review_pages(
         if not records or records[0].get("record_type") != "page_attestation":
             raise ReviewProtocolError("review page attestation is missing")
         attestation = records[0]
-        expected_attestation = {
-            "record_type": "page_attestation",
-            "schema": REVIEW_ATTESTATION_SCHEMA,
-            "page_number": expected_number,
-            "page_sha256": entry["sha256"],
-            "manifest_sha256": manifest_sha256,
-            "projection_set_sha256": manifest["projection_set_sha256"],
-            "occurrence_coverage_sha256": entry["occurrence_coverage_sha256"],
-        }
+        expected_attestation = page_attestation(manifest, manifest_sha256, entry)
         if attestation != expected_attestation or expected_number in seen_attestations:
             raise ReviewProtocolError("review page attestation is stale, reordered, or duplicated")
         seen_attestations.add(expected_number)
         visible_ids = set(entry.get("candidate_ids", []))
         for record in records[1:]:
             record_type = record.get("record_type")
-            if record_type == "candidate_verdict":
+            if record_type == "workflow_submission":
+                if set(record) != {"record_type", "token", "reply_sha256"} or not all(
+                    _sha256(record[field]) for field in ("token", "reply_sha256")
+                ):
+                    raise ReviewProtocolError("workflow submission digest is invalid")
+            elif record_type == "occurrence_conflict":
+                candidate_id = record.get("candidate_id")
+                if candidate_id not in visible_ids or not isinstance(record.get("reason"), str):
+                    raise ReviewProtocolError("occurrence conflict has no visible candidate or reason")
+                conflicts.add(candidate_id)
+            elif record_type == "candidate_verdict":
                 candidate_id = record.get("candidate_id")
                 if candidate_id not in visible_ids or candidate_id not in candidate_map:
                     raise ReviewProtocolError("review contains an extra or misplaced candidate")
@@ -889,6 +965,7 @@ def merge_review_pages(
                     record.get("candidate_fingerprint")
                     != candidate_map[candidate_id].get("candidate_fingerprint")
                     or record.get("review_group_id") != group_by_candidate.get(candidate_id)
+                    or record.get("scan_id", manifest["scan_id"]) != manifest["scan_id"]
                 ):
                     raise ReviewProtocolError("candidate review identity or hash drifted")
                 edit_plan = candidate_map[candidate_id].get("edit_plan")
@@ -991,4 +1068,6 @@ def merge_review_pages(
     missing = [item["candidate_id"] for item in candidates if item["candidate_id"] not in expanded]
     if missing:
         raise ReviewProtocolError(f"review verdict coverage is incomplete: {missing[:8]}")
+    if any(expanded[candidate_id].get("verdict") == "delete" for candidate_id in conflicts):
+        raise ReviewProtocolError("occurrence conflict must be split or retained before deletion")
     return [_compiler_review(expanded[item["candidate_id"]], item, manifest) for item in candidates]

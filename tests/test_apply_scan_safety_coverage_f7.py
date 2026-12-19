@@ -569,7 +569,7 @@ class ApplySafetyCoverageF7Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "identity.txt"
-            source.write_text("正文\n可疑片段\n", encoding="utf-8")
+            source.write_text("正文\n请访问 reader.example.org 获取更新。\n", encoding="utf-8")
             workspace = preprocess.run(source)
             text = (workspace / "versions/v1_preprocessed.txt").read_text(encoding="utf-8")
             formalize_ads(
@@ -577,8 +577,8 @@ class ApplySafetyCoverageF7Tests(unittest.TestCase):
                 [
                     {
                         "candidate_id": "AD-1",
-                        "offset": text.index("可疑片段"),
-                        "original": "可疑片段",
+                        "offset": text.index("请访问 reader.example.org 获取更新。"),
+                        "original": "请访问 reader.example.org 获取更新。",
                     }
                 ],
                 verdict="uncertain",

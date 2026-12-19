@@ -39,6 +39,8 @@ from common import (
 from book_profile import load_book_profile, verified_title
 from normalize_layout import load_config
 from parse_structure import parse as parse_chapters
+import ad_review_protocol
+import residual_audit
 import scan_identity
 from verify import (
     PROVENANCE_IDENTITY_FIELDS,
@@ -127,6 +129,7 @@ def require_export_attestation(workspace: Path, input_path: Path) -> dict[str, A
         "decision_sha256": verify_stage.get("decision_sha256"),
         "formal_run_id": verify_stage.get("formal_run_id"),
         "formal_report_sha256": verify_stage.get("formal_report_sha256"),
+        "review_bundle_sha256": verify_stage.get("review_bundle_sha256"),
         "scan_id": verify_stage.get("scan_id"),
         "candidate_set_sha256": verify_stage.get("candidate_set_sha256"),
         "apply_output": verify_stage.get("apply_output"),
@@ -165,6 +168,14 @@ def require_export_attestation(workspace: Path, input_path: Path) -> dict[str, A
         or report.get("attestation") != attestation
     ):
         raise ValueError("export verification report does not match its attestation")
+    independent = report.get("independent_residual_scan")
+    if (
+        not isinstance(independent, dict) or independent.get("complete") is not True
+        or independent.get("strong_count") != 0 or independent.get("input_sha256") != current_sha256
+        or independent.get("implementation_sha256") != residual_audit.version_sha256()
+        or scan_identity.canonical_json_sha256(independent) != attestation.get("independent_residual_sha256")
+    ):
+        raise ValueError("export requires the current passed independent residual scan")
 
     current_scan_pack = scan_identity.build_scan_rule_pack("ads")
     current_draft_pack = scan_identity.build_draft_rule_pack()
@@ -188,6 +199,12 @@ def require_export_attestation(workspace: Path, input_path: Path) -> dict[str, A
             raise ValueError(
                 f"export verification attestation has stale current-runtime {field}"
             )
+    try:
+        current_review_bundle = ad_review_protocol.review_bundle_sha256(workspace)
+    except (OSError, ValueError) as exc:
+        raise ValueError("export requires every current Agent review page") from exc
+    if current_review_bundle != attestation.get("review_bundle_sha256"):
+        raise ValueError("export review page bundle drifted after verification")
 
     attestation_sha256 = hashlib.sha256(
         json.dumps(

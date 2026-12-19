@@ -18,8 +18,11 @@ CRITICAL_MODULE_THRESHOLDS = {
     "scripts/export_outputs.py": (95.0, 90.0),
     "scripts/rollback.py": (95.0, 90.0),
     "scripts/scan_ads.py": (90.0, 85.0),
+    "scripts/ad_decision_policy.py": (88.0, 75.0),
     "scripts/make_ad_decisions.py": (75.0, 65.0),
     "scripts/build_review_html.py": (85.0, 75.0),
+    "scripts/workflow.py": (80.0, 65.0),
+    "scripts/residual_audit.py": (90.0, 75.0),
 }
 CRITICAL_MODULES = tuple(CRITICAL_MODULE_THRESHOLDS)
 

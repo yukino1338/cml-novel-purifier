@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import io
 import json
 import sys
@@ -17,6 +18,15 @@ import benchmark_scan  # noqa: E402
 
 
 class ScanBenchmarkF5Tests(unittest.TestCase):
+    def test_packed_simhash_matches_independent_bit_counts_including_ties(self) -> None:
+        for tokens in (set(), {"潮汐"}, {"潮汐", "夜雨"}, {f"江岸{index}" for index in range(800)}):
+            digests = [int.from_bytes(hashlib.blake2b(value.encode(), digest_size=8).digest(), "big") for value in tokens]
+            expected = sum(
+                (1 << bit) for bit in range(64)
+                if 2 * sum(bool(value & (1 << bit)) for value in digests) > len(digests)
+            )
+            self.assertEqual(benchmark_scan.scan_ads.simhash(tokens), expected)
+
     def test_committed_ci_baseline_is_complete_and_semantically_frozen(self) -> None:
         baseline = json.loads(
             (ROOT / "tests" / "performance" / "scan_baseline_ci.json").read_text(encoding="utf-8")
@@ -72,15 +82,12 @@ class ScanBenchmarkF5Tests(unittest.TestCase):
             seed=benchmark_scan.DEFAULT_SEED,
         )
         self.assertGreater(dense["candidate_count"], narrative["candidate_count"])
-        self.assertEqual(
-            narrative["candidate_sha256"],
-            "c97abae851fac67e63b3d468df5c36b621f69680a8b7a4bdadd28ae7c2e70ac1",
-        )
-        self.assertEqual(
-            dense["candidate_sha256"],
-            "8cfb57fc85d3d9f66dfa2c6ca598de7ae325de8d2d0eb5e455422b8b83406688",
-        )
+        baseline = json.loads((ROOT / "tests/performance/scan_baseline_ci.json").read_bytes())
+        frozen = {row["case_id"]: row for row in baseline["records"]}
         for record in (narrative, dense):
+            expected = frozen[f"100kb:{record['workload']}:boundary"]
+            self.assertEqual(record["candidate_sha256"], expected["candidate_sha256"])
+            self.assertEqual(record["candidate_set_sha256"], expected["candidate_set_sha256"])
             self.assertEqual(len(record["input_sha256"]), 64)
             self.assertEqual(len(record["candidate_sha256"]), 64)
             self.assertEqual(len(record["candidate_set_sha256"]), 64)

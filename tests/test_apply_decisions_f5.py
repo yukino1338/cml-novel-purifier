@@ -38,7 +38,7 @@ class ApplyDecisionsF5Tests(unittest.TestCase):
             root = Path(directory)
             source = root / "sample-post-apply.txt"
             source.write_text(
-                "第一章 回家\n正文从这里开始。\n站外广告\n故事继续。\n",
+                "第一章 回家\n正文从这里开始。\n请访问 reader.example.org 获取更新。\n故事继续。\n",
                 encoding="utf-8",
             )
             workspace = preprocess.run(source)
@@ -49,8 +49,8 @@ class ApplyDecisionsF5Tests(unittest.TestCase):
                 [
                     {
                         "candidate_id": "AD-1",
-                        "offset": v1_text.index("站外广告"),
-                        "original": "站外广告",
+                        "offset": v1_text.index("请访问 reader.example.org 获取更新。"),
+                        "original": "请访问 reader.example.org 获取更新。",
                     }
                 ],
                 verdict="delete",
@@ -154,11 +154,11 @@ class ApplyDecisionsF5Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "sample-a.txt"
-            source.write_text("正文\n广告\n正文\n", encoding="utf-8")
+            source.write_text("正文\n请访问 reader.example.org 获取更新。\n正文\n", encoding="utf-8")
             workspace = preprocess.run(source)
             formalize_ads(
                 workspace,
-                [{"candidate_id": "AD-1", "offset": 3, "original": "广告"}],
+                [{"candidate_id": "AD-1", "offset": 3, "original": "请访问 reader.example.org 获取更新。"}],
                 verdict="delete",
                 action="delete",
             )

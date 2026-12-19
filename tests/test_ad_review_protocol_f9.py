@@ -36,7 +36,7 @@ def identity() -> dict:
     }
 
 
-def fixture(candidate_count: int, anchor_count: int, original_size: int = 24):
+def fixture(candidate_count: int, anchor_count: int, original_size: int = 24, *, external: bool = False):
     source_parts: list[str] = []
     candidates: list[dict] = []
     drafts: list[dict] = []
@@ -49,6 +49,8 @@ def fixture(candidate_count: int, anchor_count: int, original_size: int = 24):
         for anchor_index in range(count):
             prefix = "前" * 360
             original = (
+                f"请访问 https://reader{candidate_index:03d}.example.org/{anchor_index} 获取后续。"
+                if external else
                 f"候选{candidate_index:03d}出现{anchor_index:03d}广告"
                 + "广" * original_size
             )
@@ -271,7 +273,7 @@ class AdReviewProtocolTests(unittest.TestCase):
             self.assertLessEqual(entry["bytes"], protocol.HARD_PAGE_BYTES)
 
     def test_delete_group_requires_independent_exact_gates_and_shape(self) -> None:
-        source, candidates, drafts, _ = fixture(3, 3)
+        source, candidates, drafts, _ = fixture(3, 3, external=True)
         for draft in drafts:
             draft["verdict"] = "delete"
             draft["evidence"] = [
@@ -357,7 +359,7 @@ class AdReviewProtocolTests(unittest.TestCase):
                 protocol.merge_review_pages(workspace, candidates)
 
     def test_delete_exact_group_verdict_expands_to_candidate_reviews(self) -> None:
-        source, candidates, drafts, bound_identity = fixture(2, 2)
+        source, candidates, drafts, bound_identity = fixture(2, 2, external=True)
         for draft in drafts:
             draft["verdict"] = "delete"
             draft["evidence"] = [

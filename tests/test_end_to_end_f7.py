@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import apply_decisions  # noqa: E402
 import build_review_html  # noqa: E402
 import common  # noqa: E402
+from tests.support_formal_ads import write_test_review_pages  # noqa: E402
 import export_outputs  # noqa: E402
 import finalize_ad_decisions  # noqa: E402
 import make_ad_decisions  # noqa: E402
@@ -123,7 +124,7 @@ class EndToEndSupport(unittest.TestCase):
             elif verdict == "uncertain":
                 review["blocking_reasons"] = ["requires additional context"]
             reviews.append(review)
-        common.write_jsonl(workspace / "decisions/ads_agent_reviews.jsonl", reviews)
+        write_test_review_pages(workspace, reviews)
         finalize_ad_decisions.run(
             workspace,
             "candidates/ads_pages",
@@ -428,10 +429,7 @@ class FullPipelineF7Tests(EndToEndSupport):
                 reviews.append(review)
             self.assertTrue(candidates)
             self.assertGreater(delete_count, 0)
-            common.write_jsonl(
-                workspace / "decisions/ads_agent_reviews.jsonl",
-                reviews,
-            )
+            write_test_review_pages(workspace, reviews)
 
             self.assert_cli_success("finalize_ad_decisions.py", workspace)
             self.assertEqual(

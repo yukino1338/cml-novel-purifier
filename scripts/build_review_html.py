@@ -5,11 +5,13 @@ import copy
 import hashlib
 import html
 import json
+import re
 import os
 import shlex
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from ad_rules import SIGNAL_LABELS, format_family_label
 from common import (
@@ -18,6 +20,7 @@ from common import (
     load_jsonl,
     load_jsonl_for_run,
     load_manifest,
+    read_utf8,
     resolve_current_head,
     resolve_external_output_dir,
     resolve_external_output_paths,
@@ -38,8 +41,8 @@ MODULES = ("ads", "titles", "blocked")
 ADS_DECISIONS = "decisions/ads_decisions.jsonl"
 ADS_DRAFT_DECISIONS = "decisions/ads_decisions.draft.jsonl"
 REVIEW_ASSET_DIR = Path(__file__).resolve().parents[1] / "assets" / "review"
-REVIEW_TEMPLATE_VERSION = "2"
-REVIEW_UI_SCHEMA = 2
+REVIEW_TEMPLATE_VERSION = "5"
+REVIEW_UI_SCHEMA = 3
 REVIEW_TEMPLATE_SENTINEL = "__CML_REVIEW_TEMPLATE_VERSION__"
 MAX_REVIEW_ORIGINAL_CHARS = 4_000
 MAX_REVIEW_CONTEXT_CHARS = 600
@@ -162,6 +165,7 @@ WORKFLOW_RISK_LABELS = {
     "completed": "已完成，无阻止项",
 }
 BATCH_BOOK_SUMMARY_KEYS = (
+    "human_candidates",
     "ads_candidates",
     "title_candidates",
     "blocked_candidates",
@@ -979,6 +983,8 @@ def _plain_reason(signals: Any, mutation_guard: Any) -> str:
 
 
 def _display_title(candidate: dict[str, Any], family: dict[str, Any], original: str) -> str:
+    if isinstance(candidate.get("edit_plan"), dict):
+        return "正文中的推广语"
     signals = candidate.get("signals")
     signal_values = signals if isinstance(signals, list) else []
     labels = [
@@ -1056,6 +1062,8 @@ def review_candidate(
     draft: dict[str, Any] | None,
     decision: dict[str, Any] | None,
     operation: dict[str, Any] | None,
+    *,
+    source_text: str | None = None,
 ) -> dict[str, Any]:
     candidate_id = str(candidate.get("candidate_id") or "")
     chapter = _bounded_locator(first_chapter(candidate, decision or draft))
@@ -1076,10 +1084,19 @@ def review_candidate(
     anchors = candidate.get("anchors")
     anchor_details = []
     if isinstance(anchors, list):
-        for anchor in anchors[:MAX_REVIEW_ANCHORS]:
+        for index, anchor in enumerate(anchors[:MAX_REVIEW_ANCHORS]):
             if not isinstance(anchor, dict):
                 continue
-            anchor_details.append(_review_anchor_projection(anchor))
+            projected = _review_anchor_projection(anchor)
+            # The scan stores only three samples and ten-character anchor affixes.
+            # More locations need their own surroundings, never the first sample's.
+            if index and source_text is not None and module == "ads":
+                start, end = anchor.get("offset"), anchor.get("end")
+                if (type(start) is int and type(end) is int and 0 <= start < end <= len(source_text)
+                        and source_text[start:end] == anchor.get("original")):
+                    projected["prefix"] = source_text[max(0, start - MAX_REVIEW_ANCHOR_AFFIX_CHARS):start]
+                    projected["suffix"] = source_text[end:end + MAX_REVIEW_ANCHOR_AFFIX_CHARS]
+            anchor_details.append(projected)
     family_raw = family_metadata(candidate, draft, decision) if module == "ads" else {}
     formal_blocking = formal_blocking_metadata(decision)
     draft_blocking = formal_blocking_metadata(draft)
@@ -1122,10 +1139,23 @@ def review_candidate(
     eligibility = ad_decision_policy.delete_eligibility(
         candidate,
         module=module,
-        protection_conflict=bool(blocking.get("protection_conflict")),
-        formal_blockers=tuple(str(value) for value in blocking.get("blockers", [])),
+        protection_conflict=bool(blocking.get("protection_conflict") and not blocking.get("protected_terms")),
+        protected_terms=[str(term) for term in blocking.get("protected_terms", [])],
+        formal_blockers=tuple(
+            str(value) for value in blocking.get("blockers", [])
+            if (decision or {}).get("review_owner") != "user" or str(value) in {
+                "anchors_truncated", "occurrence_source_mismatch", "second_review_required",
+            }
+        ),
         projection_truncated=projection_truncated,
+        source_text=source_text,
     )
+    # A draft title hit already resolved by formal compilation and application
+    # is history, not an outstanding conflict. Leave edit permissions unchanged.
+    if (operation and decision and decision.get("verdict") == "delete"
+            and decision.get("watermark_check", {}).get("method") == "periodic_promotion"
+            and not draft_blocking["blockers"] and draft_blocking["protected_terms"]):
+        blocking["protection_conflict"] = formal_blocking["protection_conflict"]
     segment_previews: list[dict[str, Any]] = []
     segment_preview_text_truncated = False
     if edit_plan_validated:
@@ -1156,6 +1186,34 @@ def review_candidate(
         (value for value in anchor_details if isinstance(value, dict)),
         {},
     )
+    before = ctx["before"].strip()
+    after = ctx["after"].strip()
+    prefix = before + "\n\n" if before else ""
+    suffix = "\n\n" + after if after else ""
+    runs = [{"kind": "context", "text": prefix}] if prefix else []
+    whole_preview_truncated = False
+    if edit_plan_validated and segment_previews and not segment_previews_truncated:
+        for index, plan in enumerate(candidate["edit_plan"]["occurrence_plans"]):
+            original = candidate["anchors"][index]["original"]
+            fragments = [{
+                "kind": "proposed_delete" if part["kind"] == "external_ad" else "kept",
+                "text": original[part["relative_start"]:part["relative_end"]],
+            } for part in plan["segments"]]
+            if index:
+                segment_previews[index]["proof_runs"] = fragments
+            else:
+                runs.extend(fragments)
+        post_edit = prefix + first_segment_preview["after_text"] + suffix
+    else:
+        fragment = str(first_anchor.get("original") or ctx["original"])
+        whole_preview_truncated = any(a["truncated"] for a in anchor_details)
+        runs.append({
+            "kind": "proposed_delete" if eligibility["delete_allowed"] or operation else "kept",
+            "text": fragment,
+        })
+        post_edit = (before + "\n\n" + after).strip() if eligibility["delete_allowed"] or operation else ""
+    if suffix:
+        runs.append({"kind": "context", "text": suffix})
     fingerprint = candidate.get("candidate_fingerprint")
     if not isinstance(fingerprint, str) or not fingerprint:
         fingerprint = _canonical_sha256(
@@ -1196,7 +1254,8 @@ def review_candidate(
         "original": ctx["original"],
         "after": ctx["after"],
         "match_text": first_anchor.get("original") or "",
-        "excerpt_truncated": bool(ctx["excerpt_truncated"]),
+        "excerpt_truncated": bool(ctx["excerpt_truncated"] or whole_preview_truncated),
+        "whole_preview_truncated": whole_preview_truncated,
         "mutation_guard": mutation_guard,
         "edit_plan_id": edit_plan_id,
         "edit_plan_validated": edit_plan_validated,
@@ -1206,6 +1265,8 @@ def review_candidate(
         "keep_preview": first_segment_preview.get("keep_text", ""),
         "delete_preview": first_segment_preview.get("delete_text", ""),
         "post_edit_preview": first_segment_preview.get("after_text", ""),
+        "proof_runs": runs,
+        "proof_after": post_edit,
         **family,
         **blocking,
         **eligibility,
@@ -1219,6 +1280,7 @@ def review_candidate(
             or segment_preview_text_truncated
         ),
         "needs_review": False,
+        "review_owner": (decision or {}).get("review_owner", "agent"),
         "review_reasons": [],
         "rollback": rollback,
     }
@@ -1264,6 +1326,9 @@ def module_review(
     drafts = by_candidate_id(draft_records)
     decisions = by_candidate_id(decision_records)
     operations = ad_operation_map(operation_records) if module == "ads" else {}
+    source_text = None
+    if module == "ads" and scan_current and isinstance(scan_report.get("input"), str):
+        source_text = read_utf8(resolve_in_workspace(workspace, scan_report["input"], role="read"))
 
     review_items: list[dict[str, Any]] = []
     for candidate in candidates:
@@ -1276,6 +1341,7 @@ def module_review(
                 drafts.get(candidate_id),
                 decisions.get(candidate_id),
                 operations.get(candidate_id),
+                source_text=source_text,
             )
         )
     details = review_items[:max_items]
@@ -1324,6 +1390,7 @@ def annotate_review_items(
     formal_uncertain = 0
     protection_conflicts = 0
     review_candidate_count = 0
+    human_occurrences = 0
     for module in MODULES:
         for item in modules[module].get("review_items", []):
             reasons: list[str] = []
@@ -1339,9 +1406,20 @@ def annotate_review_items(
             if candidate_id and candidate_id in anomaly_ids:
                 reasons.append("候选锚点记录异常")
             item["review_reasons"] = list(dict.fromkeys(reasons))
-            item["needs_review"] = bool(reasons)
-            if reasons:
+            owner = "agent"
+            if module != "ads" or item.get("formal_decision") in {"keep", "delete"}:
+                owner = "resolved"
+            if candidate_id in anomaly_ids or item.get("anchors_truncated") or (
+                item.get("formal_decision") and item.get("protection_conflict")
+            ):
+                owner = "system"
+            elif item.get("formal_decision") == "uncertain":
+                owner = item["review_owner"]
+            item["owner"] = owner
+            item["needs_review"] = owner == "user"
+            if owner == "user":
                 review_candidate_count += 1
+                human_occurrences += int(item.get("occurrence_count", 0))
     return {
         "formal_uncertain": formal_uncertain,
         "protection_conflicts": protection_conflicts,
@@ -1349,6 +1427,7 @@ def annotate_review_items(
         "validation_candidate_ids": sorted(residual_ids),
         "anomaly_candidate_ids": sorted(anomaly_ids),
         "review_candidate_count": review_candidate_count,
+        "human_occurrences": human_occurrences,
     }
 
 
@@ -1614,46 +1693,33 @@ def workspace_review(workspace: Path, max_items: int, sample_limit: int) -> dict
 
 
 def _user_state(item: dict[str, Any]) -> dict[str, str]:
-    key = str(item.get("workflow", {}).get("key") or "")
-    candidates = sum(
-        int(item.get("modules", {}).get(module, {}).get("candidate_count", 0) or 0)
-        for module in MODULES
-    )
+    workflow = item.get("workflow", {})
+    terminal = item.get("terminal")
+    key = str(terminal or workflow.get("key") or "")
+    summary = item.get("review_summary", {})
+    human = int(summary.get("review_candidate_count", 0))
     if key == "completed":
-        return {
-            "key": "completed",
-            "label": "已完成",
-            "next_action": "打开清洗后的阅读文件；如需抽查，可主动打开候选工作台。",
-        }
-    if key == "needs-review":
-        return {
-            "key": "needs-review",
-            "label": "需要复核",
-            "next_action": "阅读下方首条候选，形成复核请求后交给 Agent 校验并应用。",
-        }
-    if key == "awaiting-agent" and candidates:
-        return {
-            "key": "needs-review",
-            "label": "需要复核",
-            "next_action": "阅读下方当前候选，形成复核请求后交给 Agent 校验并应用。",
-        }
-    if key in {"awaiting-agent", "pending-verify", "verified"}:
-        return {
-            "key": "awaiting-agent",
-            "label": "等待 Agent 应用",
-            "next_action": "把复核请求交给 Agent；网页本身不会修改小说。",
-        }
-    if not candidates:
-        return {
-            "key": "inspection-only",
-            "label": "仅检查",
-            "next_action": "当前没有待处理候选，无需操作。",
-        }
-    return {
-        "key": "stopped",
-        "label": "已安全停止",
-        "next_action": "查看技术审计中的阻止原因，修复后重新生成页面。",
-    }
+        headline, label, action = "清洗稿已就绪", "已完成", "原文件保留在原处，清洗稿已另存。"
+    elif any(b.get("code") == "second_review_required" for b in item.get("publication_blockers", [])):
+        headline, label, action = "需要独立复审", "已暂停", "这次拟删范围较大，暂未生成新稿。"
+    elif key in {"needs_review", "needs-review"} and human:
+        positions = int(summary.get("human_occurrences", human))
+        headline = f"有 {positions} 处需要你确认"
+        label = "待复核"
+        action = "选好后点「复制复核请求」，粘贴到原对话。"
+        if positions > human:
+            action = f"已归为 {human} 组。" + action
+    elif key in {"needs_review", "needs-review", "awaiting-agent", "pending-verify", "verified"}:
+        headline, label, action = "还需 AI 处理", "处理中", "回到原对话，说“请继续核对这本书，告诉我还缺什么”。"
+    elif key in {"blocked", "stopped"}:
+        headline, label, action = "处理已停止", "已停止", "请把当前原因交给助手。本次没有生成清洗稿。"
+    elif key == "incomplete":
+        headline, label, action = "最终检查尚未完成", "检查未完", "让助手继续验证，本次没有生成清洗稿。"
+    elif key in {"report_only", "inspection-only"}:
+        headline, label, action = "检查完成", "仅检查", "打开下方报告查看发现。"
+    else:
+        headline, label, action = "等待处理", "待处理", "回到原对话查看当前进度。"
+    return {"key": key, "headline": headline, "label": label, "next_action": action}
 
 
 def _normalized_review_item(raw: dict[str, Any], display_index: int) -> dict[str, Any]:
@@ -1662,6 +1728,11 @@ def _normalized_review_item(raw: dict[str, Any], display_index: int) -> dict[str
         raise TypeError("review item must be a mapping")
     candidate_id = str(item.get("candidate_id") or "")
     module = str(item.get("module") or "ads")
+    owner = item.get("owner", "resolved" if item.get("formal_decision") in {"keep", "delete"} else "agent")
+    if owner not in ("agent", "user", "system", "resolved"):
+        raise ValueError("unknown review owner")
+    item["owner"] = owner
+    item["needs_review"] = owner == "user"
     raw_anchors = item.get("anchors") if isinstance(item.get("anchors"), list) else []
     anchors = [
         _review_anchor_projection(anchor)
@@ -1730,6 +1801,8 @@ def _normalized_review_item(raw: dict[str, Any], display_index: int) -> dict[str
     )
     family_label, _ = bounded_text(item.get("family_label"), 120, "head")
     item.update(eligibility)
+    if item.get("segment_previews_truncated") or item.get("anchors_truncated") or item.get("whole_preview_truncated"):
+        item.update(delete_allowed=False, batch_delete_allowed=False, segment_delete_allowed=False)
     item.update(
         {
             "candidate_id": candidate_id,
@@ -1778,6 +1851,9 @@ def build_review_payload(item: dict[str, Any]) -> dict[str, Any]:
                     "mutation_guard": review_item.get("mutation_guard"),
                     "edit_plan_id": review_item.get("edit_plan_id"),
                     "edit_plan_sha256": review_item.get("edit_plan_sha256"),
+                    "owner": review_item["owner"],
+                    "allowed": [review_item[key] for key in
+                                ("delete_allowed", "segment_delete_allowed", "batch_delete_allowed")],
                 }
             )
         modules[module] = {"label": MODULE_LABELS[module], "items": normalized}
@@ -1789,23 +1865,110 @@ def build_review_payload(item: dict[str, Any]) -> dict[str, Any]:
                 "items": identities,
             }
         )
+    cohorts: dict[str, list[dict[str, Any]]] = {}
+    for row in modules["ads"]["items"]:
+        if row["owner"] == "user" and row["batch_delete_allowed"] and not row.get("edit_plan_id") and row.get("family_key"):
+            cohorts.setdefault(row["review_group_id"], []).append(row)
+    approved_groups = {}
+    for members in cohorts.values():
+        if len(members) < 2:
+            continue
+        identifier = "BG-" + _canonical_sha256([row["candidate_fingerprint"] for row in members])[:24]
+        approved_groups[identifier] = [row["candidate_id"] for row in members]
+        for row in members:
+            row["batch_group_id"] = identifier
     review_state_id = _canonical_sha256(
         {
             "review_ui_schema": REVIEW_UI_SCHEMA,
             "workspace_identity": workspace_identity,
             "modules": identity_modules,
+            "approved_groups": approved_groups,
         }
     )
     return {
         "review_ui_schema": REVIEW_UI_SCHEMA,
         "workspace_identity": workspace_identity,
         "review_state_id": review_state_id,
+        "delivery_id": item.get("delivery_id"),
         "name": item.get("name"),
         "user_state": _user_state(item),
         "review_summary": item.get("review_summary", {}),
         "modules": modules,
         "reason_codes": list(REASON_CODES),
+        "approved_groups": approved_groups,
     }
+
+
+def validate_review_request(workspace: Path, request: dict[str, Any]) -> list[dict[str, Any]]:
+    """Check the user's intent against the current trusted delivery and review facts."""
+    import publish_result
+
+    required = {"schema", "workspace_identity", "review_state_id", "delivery_id", "requests"}
+    if set(request) != required or request["schema"] != "cml.review-request.v2":
+        raise ValueError("review request schema is obsolete or invalid")
+    manifest = load_manifest(workspace)
+    root = publish_result.resolve_delivery_root(workspace, manifest, None)
+    book = publish_result.book_root_for(root, manifest)
+    latest = publish_result._load_latest(
+        book / publish_result.LATEST_NAME,
+        book_root=book, expected_source_id=publish_result.source_id(manifest),
+        expected_book=Path(manifest["source"]["name"]).stem,
+    )
+    if not latest or not publish_result.source_matches_v0(workspace, manifest):
+        raise ValueError("review delivery is stale")
+    attempt = latest["latest_attempt"]
+    if attempt["delivery_id"] != request["delivery_id"] or attempt["status"] not in {"needs_review", "completed"}:
+        raise ValueError("review request does not match the latest eligible delivery")
+    item = workspace_review(workspace, 80, 3)
+    payload = build_review_payload(item)
+    if any(request[key] != payload[key] for key in ("workspace_identity", "review_state_id")):
+        raise ValueError("review request belongs to another workspace or superseded state")
+    items = {row["candidate_id"]: row for row in payload["modules"]["ads"]["items"]}
+    proposals = request["requests"]
+    if not isinstance(proposals, list) or not 1 <= len(proposals) <= len(items):
+        raise ValueError("review request does not contain applicable judgments")
+    checked = set()
+    grouped: dict[str, set[str]] = {}
+    for row in proposals:
+        base = {"candidate_id", "candidate_fingerprint", "verdict", "reason_code", "note"}
+        optional = {"edit_plan_id", "splice_strategy", "batch_group_id"}
+        if not isinstance(row, dict) or not base <= row.keys() <= base | optional:
+            raise ValueError("unexpected or missing review request fields")
+        identifier = row["candidate_id"]
+        if not isinstance(identifier, str) or identifier in checked or identifier not in items:
+            raise ValueError("unknown or repeated review candidate")
+        checked.add(identifier)
+        current = items[identifier]
+        verdict, note, reason = row["verdict"], row["note"], row["reason_code"]
+        if (
+            row["candidate_fingerprint"] != current["candidate_fingerprint"]
+            or verdict not in ("keep", "delete", "uncertain") or reason not in REASON_CODES
+            or not isinstance(note, str) or len(note) > 500
+            or (current["owner"] != "user" and not (
+                attempt["status"] == "completed" and current["owner"] == "resolved" and verdict == "uncertain"
+            ))
+        ):
+            raise ValueError("review request cannot act on the current candidate")
+        if (verdict == "uncertain" or reason in {"custom", "segment_boundary_wrong"}) and not note.strip():
+            raise ValueError("this review request requires a note")
+        if reason == "segment_boundary_wrong" and verdict != "uncertain":
+            raise ValueError("boundary exceptions must remain unresolved")
+        if verdict == "delete" and current["segment_delete_allowed"]:
+            if row.get("edit_plan_id") != current["edit_plan_id"] or row.get("splice_strategy") != "exact_segment":
+                raise ValueError("segment selection is stale or missing")
+        elif "edit_plan_id" in row or "splice_strategy" in row:
+            raise ValueError("review request cannot override the edit plan")
+        if verdict == "delete" and not (current["delete_allowed"] or current["segment_delete_allowed"]):
+            raise ValueError("candidate has no current deletion authority")
+        if "batch_group_id" in row:
+            group = row["batch_group_id"]
+            if not isinstance(group, str) or group != current.get("batch_group_id"):
+                raise ValueError("batch review authority is stale")
+            grouped.setdefault(group, set()).add(identifier)
+    for group, selected in grouped.items():
+        if selected != set(payload["approved_groups"].get(group, [])):
+            raise ValueError("batch review does not cover the permitted group")
+    return proposals
 
 
 def aggregate(workspaces: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1914,9 +2077,8 @@ def build_batch_books(
                     "pending_count": pending_count,
                 },
                 "summary": {
-                    key: summary[key]
-                    for key in BATCH_BOOK_SUMMARY_KEYS
-                    if key in summary
+                    **{key: summary[key] for key in BATCH_BOOK_SUMMARY_KEYS if key in summary},
+                    "human_candidates": int(item.get("review_summary", {}).get("review_candidate_count", 0)),
                 },
                 "html": f"books/{book_id}.html",
                 "sha256": page_sha256,
@@ -2265,58 +2427,36 @@ def render_completion_panel(item: dict[str, Any]) -> str:
 
 
 def render_exception_review(item: dict[str, Any], index: int) -> str:
-    review_summary = item.get("review_summary", {})
     payload = build_review_payload(item)
     payload_json = json_for_html_script(payload)
-    bounded_excerpt = any(
-        bool(review_item.get("excerpt_truncated"))
-        or bool(review_item.get("anchors_truncated"))
-        or bool(review_item.get("metadata_truncated"))
-        or any(
-            isinstance(anchor, dict) and bool(anchor.get("truncated"))
-            for anchor in review_item.get("anchors", [])
-        )
-        for module in MODULES
-        for review_item in item["modules"][module].get("review_items", [])
-    )
-    bounded_notice = (
-        "<p class='review-alert'><b>网页仅展示有界摘录</b><span>完整候选、证据与锚点请以工作区 candidates/ 和 decisions/ 为准。</span></p>"
-        if bounded_excerpt
-        else ""
-    )
-    issue_parts = []
-    for key, label in (
-        ("formal_uncertain", "正式未决"),
-        ("validation_issues", "验证残留"),
-        ("protection_conflicts", "保护冲突"),
-    ):
-        count = int(review_summary.get(key, 0) or 0)
-        if count:
-            issue_parts.append(f"{label} {count}")
-    anomaly_count = int(item.get("summary", {}).get("anomalies", 0) or 0)
-    if anomaly_count:
-        issue_parts.append(f"锚点异常 {anomaly_count}")
-    issue_html = (
-        f"<div class='review-alert'><b>本次需要复核</b><span>{esc(' · '.join(issue_parts))}</span></div>"
-        if issue_parts
-        else ""
-    )
+    human_count = payload["review_summary"].get("review_candidate_count", 0)
+    candidate_count = sum(len(module["items"]) for module in payload["modules"].values())
     body = f"""
 <section class='exception-review' aria-labelledby='review-title-{index}'>
-<div class='review-heading'>
-  <div><p class='eyebrow'>当前任务</p><h3 id='review-title-{index}'>阅读候选并形成复核请求</h3></div>
-  <p class='muted'>网页不会修改小说；Agent 会重新读取当前 ledger、校验身份并 dry-run。</p>
+<h2 class='sr-only' id='review-title-{index}'>复核记录</h2>
+<div class='mobile-directory'><button type='button' data-review-directory aria-expanded='false'>目录</button><span data-review-mobile-progress></span>{'<button type="button" data-review-mobile-copy disabled>复制请求</button>' if human_count else ''}</div>
+<div class='review-results' data-review-results tabindex='-1' aria-label='逐处复核'></div>
+<noscript><p>浏览器脚本不可用。可读取本页说明和已交付文件，复核操作需要启用脚本。</p></noscript>
+<div class='review-summary' role='status' aria-live='polite'><span data-review-count></span><span data-review-selected>尚未准备请求</span><span data-review-remaining hidden></span></div>
+<div class='review-footer' data-request-controls>
+  <button type='button' data-review-copy disabled>复制复核请求</button>
+  <button type='button' class='text-button' data-review-download disabled>下载复核请求</button>
+  <button type='button' class='text-button' data-review-undo-global disabled>撤销上一步</button>
+  <span class='copy-status' data-review-copy-status role='status' aria-live='polite'></span>
+  <textarea hidden readonly data-review-copy-fallback aria-label='复核请求文本'></textarea>
 </div>
-{issue_html}
-{bounded_notice}
-<div class='review-results' data-review-results tabindex='-1' aria-label='候选工作台'></div>
+<div class='progress-tools'>
+  <button type='button' data-review-export-progress>保存进度</button>
+  <label class='file-button'>恢复进度<input type='file' accept='application/json,.json' data-review-import-progress></label>
+  <button type='button' data-review-clear>清空选择</button>
+</div>
+<details class='review-filters'><summary>筛选与批量处理</summary>
 <div class='review-toolbar'>
-  <label>模块<select data-review-module><option value='all'>全部模块</option>{''.join(f"<option value='{module}'>{MODULE_LABELS[module]}</option>" for module in MODULES)}</select></label>
+<label>模块<select data-review-module><option value='all'>全部模块</option>{''.join(f"<option value='{module}'>{MODULE_LABELS[module]}</option>" for module in MODULES)}</select></label>
   <label>范围<select data-review-scope><option value='review'>仅需复核</option><option value='all'>全部候选（主动查看）</option></select></label>
   <label>状态<select data-review-status><option value='all'>全部状态</option><option value='formal:uncertain'>正式未决</option><option value='formal:delete'>正式删除</option><option value='formal:keep'>正式保留</option><option value='no-formal'>尚无正式结论</option><option value='draft:delete'>草稿建议删除</option><option value='draft:uncertain'>草稿待判</option><option value='draft:keep'>草稿建议保留</option></select></label>
   <label class='review-search'>搜索<input type='search' data-review-search placeholder='编号、章节、原文或信号'></label>
 </div>
-<div class='review-summary'><span data-review-count role='status' aria-live='polite'></span><span data-review-selected role='status' aria-live='polite'>未提出调整</span></div>
 <div class='review-batchbar'>
   <button type='button' class='quiet-button' data-review-check-visible>勾选当前页</button>
   <button type='button' class='quiet-button' data-review-batch='keep'>批量保留</button>
@@ -2325,22 +2465,12 @@ def render_exception_review(item: dict[str, Any], index: int) -> str:
   <label class='batch-note'>批量说明（暂不判断或推翻正式结论时必填）<textarea maxlength='500' rows='2' data-review-batch-note placeholder='说明共同的上下文或判断依据'></textarea></label>
   <span class='muted' data-review-batch-status></span>
 </div>
-<div class='review-footer'>
-  <button type='button' data-review-copy>复制复核请求 JSON</button>
-  <button type='button' class='quiet-button' data-review-export-progress>导出进度 JSON</button>
-  <label class='file-button'>导入进度 JSON<input type='file' accept='application/json,.json' data-review-import-progress></label>
-  <button type='button' class='quiet-button' data-review-clear>清除全部请求</button>
-  <span class='copy-status' data-review-copy-status role='status' aria-live='polite'></span>
-</div>
+</details>
 <script type='application/json' class='review-payload'>{payload_json}</script>
 </section>
 """
-    candidate_count = sum(
-        len(payload["modules"][module]["items"])
-        for module in MODULES
-    )
-    if item.get("workflow", {}).get("key") == "completed" and candidate_count == 0:
-        return f"<details class='completed-inspection'><summary>主动复核</summary>{body}</details>"
+    if not human_count:
+        return f"<details class='completed-inspection'><summary data-all-records>查看改动与全部记录 · {candidate_count}</summary>{body}</details>"
     return body
 
 
@@ -2381,32 +2511,30 @@ def render_processing_info(item: dict[str, Any]) -> str:
 
 def render_batch_index_html(data: dict[str, Any], title: str) -> str:
     review_css, _ = load_review_assets()
-    rows = []
+    groups: dict[str, list[str]] = {"需要你复核": [], "还需处理": [], "已完成": []}
     for book in data.get("books", []):
         status = book.get("status", {})
-        risk = book.get("risk", {})
         summary = book.get("summary", {})
-        detail_parts = []
-        attention_count = int(risk.get("attention_count", 0) or 0)
-        pending_count = int(risk.get("pending_count", 0) or 0)
-        if attention_count:
-            detail_parts.append(f"{attention_count} 项阻止或异常")
-        if pending_count:
-            detail_parts.append(f"{pending_count} 条广告候选待正式判断")
-        if not detail_parts:
-            detail_parts.append(str(risk.get("label") or "当前没有额外风险说明。"))
-        rows.append(
+        human = int(summary.get("human_candidates", 0))
+        group = "需要你复核" if human else "已完成" if status.get("key") == "completed" else "还需处理"
+        href = str(book.get("html") or "")
+        if not re.fullmatch(r"books/[a-f0-9]{64}\.html", href):
+            raise ValueError("invalid batch reading link")
+        groups[group].append(
             f"""
 <li class='batch-book batch-state-{esc(status.get('key'))}'>
   <div class='batch-book-main'>
     <div><span class='batch-book-name'>{esc(book.get('name'))}</span><span class='state-badge state-{esc(status.get('key'))}'>{esc(status.get('label'))}</span></div>
-    <p>{esc(' · '.join(detail_parts))}</p>
-    <div class='module-metrics'>{render_metric_cards(summary, ('ads_candidates', 'formal_uncertain', 'deleted_operations', 'anomalies'))}</div>
+    {f'<p>{human} 个问题待判断</p>' if human else ''}
   </div>
-  <a class='batch-open' href='{esc(book.get('html'))}'>查看本书结果</a>
+  <a class='batch-open' href='{esc(href)}'>查看本书结果</a>
 </li>
 """
         )
+    lists = "".join(
+        f"<section class='batch-home'><h2>{esc(group)}</h2><ul class='batch-book-list'>{''.join(rows)}</ul></section>"
+        for group, rows in groups.items() if rows
+    )
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -2419,24 +2547,92 @@ def render_batch_index_html(data: dict[str, Any], title: str) -> str:
 </style>
 </head>
 <body>
+<div class='reading-topbar'><div><strong>CML</strong><span>小说净化</span></div></div>
 <main class='page-shell'>
-<header class='page-header'>
-  <div><p class='eyebrow'>CML 小说清洗</p><h1>{esc(title)}</h1><p class='header-copy'>按风险优先查看每本小说的独立离线结果。</p></div>
-</header>
-<section class='overview'><p class='eyebrow'>批量处理概览</p><div class='metrics'>{render_metric_cards(data.get('summary', {}), (
-    'workspace_count', 'formal_uncertain', 'ads_decision_pending', 'anomalies', 'deleted_operations', 'changed_characters',
-))}</div></section>
-<section class='batch-home' aria-labelledby='batch-home-title'>
-  <div class='batch-heading'>
-    <div><p class='eyebrow'>批量处理入口</p><h2 id='batch-home-title'>小说列表（风险优先）</h2></div>
-    <p>每本小说使用独立、自包含的离线页面；首页不载入候选正文和审计明细。</p>
-  </div>
-  <ol class='batch-book-list'>{''.join(rows)}</ol>
-</section>
+<header class='workspace-hero'><h1>{esc(title)}</h1></header>
+{lists}
 </main>
 </body>
 </html>
 """
+
+
+# The same self-contained woodcut appears on the start page and the reading proof.
+MASTHEAD = """<header class="reading-topbar"><div>
+<svg viewBox="0 0 36 36" width="34" height="34" aria-hidden="true">
+<rect x="1" y="1" width="34" height="34" rx="9" fill="#164e46"/>
+<path d="M7 11q6 0 10 4v12q-4-4-10-4zM29 11q-6 0-10 4v12q4-4 10-4z" fill="#fffcf2"/>
+<path d="M18 13q-1-6 5-7 0 5-5 7" fill="#ffc788"/></svg>
+<strong>CML</strong><span>小说净化</span><small>本地文件</small></div></header>"""
+
+RIVER = """<svg class="river" viewBox="0 0 640 182" aria-hidden="true" focusable="false">
+<defs>
+  <linearGradient id="mist" x2="0" y2="1">
+    <stop stop-color="#76a298"/><stop offset="1" stop-color="#e5ece2"/>
+  </linearGradient>
+  <linearGradient id="peak" x2=".25" y2="1">
+    <stop stop-color="#1b5953"/><stop offset="1" stop-color="#9fbcb0"/>
+  </linearGradient>
+  <linearGradient id="fade">
+    <stop stop-color="white" stop-opacity="0"/><stop offset=".38" stop-color="white"/>
+    <stop offset=".88" stop-color="white"/><stop offset="1" stop-color="white" stop-opacity="0"/>
+  </linearGradient>
+  <mask id="banks"><path fill="url(#fade)" d="M0 0h640v182H0z"/></mask>
+  <path id="ridge" d="M20 139q70-24 108-21c35-2 57-15 74-16l29-13 12 2 35-16 12 3 28-9 22 7 39 17 37-11 22-20 24-4 20-13 12 2 29-23 12 8 19 2 46 24 31 4 21 10v61z"/>
+  <path id="slope" d="M373 135l55-13 17-9 12 1 23-13 12 2 27-13 36-3 39-21 35-3 25-14v86z"/>
+  <path id="pine" d="M0 0l-4 11 2-1-5 8 4-1-6 10 8-3v6h2v-6l8 3-6-10 4 1-5-8 2 1z"/>
+  <pattern id="grain" width="4" height="4" patternUnits="userSpaceOnUse" patternTransform="rotate(32)">
+    <path stroke="#fffdf5" stroke-width=".8" d="M0 0v4"/>
+  </pattern>
+</defs>
+<g mask="url(#banks)">
+  <circle cx="360" cy="57" r="24" fill="#df704d"/>
+  <use href="#ridge" fill="url(#mist)" opacity=".48" transform="translate(-112 32) scale(1 .75)"/>
+  <use href="#ridge" fill="url(#mist)"/><use href="#ridge" fill="url(#grain)" opacity=".68"/>
+  <path d="M0 108l85-20 13 2 38-15 19 8 18-3 36 17 13 1 14-5 37 18 46 6 55 14-374 9" fill="url(#mist)"/>
+  <path d="M0 92l58-17 29 14 16 1 29 22 13 1 35 13 28 8 34 4H0M318 132l46-7 22-9 18-2 27-15 17-15 15-3 12-10 19 5 42-24 25 4 15-10 35 8 33-13v87" fill="url(#peak)"/>
+  <use href="#slope" fill="#285e56"/><use href="#slope" fill="url(#grain)" opacity=".75"/>
+  <g fill="#174e47">
+    <path d="M431 141l45-10 14-6 40-3 29-4 34-12 52-5v38z"/>
+    <use href="#pine" transform="translate(542 91) scale(.8 1.12)"/>
+    <use href="#pine" transform="translate(527 102) scale(.62 .78)"/>
+    <use href="#pine" transform="translate(556 99) scale(.72 .84)"/>
+    <use href="#pine" transform="translate(570 76) scale(.94 1.48)"/>
+    <use href="#pine" transform="translate(590 86) scale(.94 1.12)"/>
+    <use href="#pine" transform="translate(512 111) scale(.38 .53)"/>
+  </g>
+  <path stroke="#7ca39a" fill="none" stroke-linecap="round"
+   d="M60 143h160m-67 5h95m-55 5h26m11-17h148m-63 4h88m26 5h180m-207 4h72m-12 4h86m-51 5h29m-236 4h45m-27 4h112m-78 4h21m44-18h40m-137 5h27"/>
+  <path d="M355 138h17m-26 5h23m-19 5h10m-6 6h19m-19 5h6" fill="none" stroke="#e39063" stroke-width="1.4"/>
+  <g fill="#193e38" transform="translate(269 146)">
+    <path d="M-4 4q26 6 61-1l-8 6H4zM6 5q2-16 19-10l5 10z"/>
+    <path d="M34 4l3-10 4-1 5 11zM34-9l6-4 6 4z"/><path stroke="#193e38" stroke-width="1.5" d="M38-5l31 18"/>
+    <path d="M12 0l-1 5m5-6v6m4-6 1 6" stroke="#94ada0"/>
+    <circle cx="28" cy="1" r="2.2" fill="#e47b50"/>
+  </g>
+  <path d="M210 51q6-1 10 4 3-8 9-9m6-8q5-1 9 4 1-5 7-8m-3 27q3 0 7 3 2-5 6-6" fill="none" stroke="#254f49" stroke-width="1.8"/>
+</g></svg>"""
+
+
+def verified_comparison(item: dict[str, Any], text: str) -> dict[str, Any] | None:
+    """Show one bounded example only if the joined lines exist in the verified export."""
+    sample = next((row for row in item["modules"]["ads"].get("review_items", [])
+                   if row.get("operation_action") == "delete" and row.get("proof_runs")), None)
+    if not sample or sample.get("excerpt_truncated") or sample.get("segment_previews_truncated"):
+        return None
+    runs = sample["proof_runs"]
+    contexts = [runs[0], runs[-1]]
+    left, right = (run["text"].strip() if run["kind"] == "context" else "" for run in contexts)
+    left = left.splitlines()[-1] if left else ""
+    right = right.splitlines()[0] if right else ""
+    if right and not right.endswith(tuple("。！？…」』”’!?.")):
+        right = ""
+    fragments = [run for run in runs if run["kind"] != "context"]
+    kept = "".join(run["text"] for run in fragments if run["kind"] == "kept")
+    after = "\n".join(part for part in (left, kept, right) if part)
+    if not after or after not in text or not any(run["kind"] == "proposed_delete" for run in fragments):
+        return None
+    return {"left": left, "fragments": fragments, "right": right, "after": after}
 
 
 def render_workspace(item: dict[str, Any], expanded: bool, index: int) -> str:
@@ -2472,6 +2668,11 @@ def render_workspace(item: dict[str, Any], expanded: bool, index: int) -> str:
         )
     summary = item.get("summary", {})
     user_state = _user_state(item)
+    audit = "".join(f"<li>{esc(path)}</li>" for path in item.get("audit_paths", []))
+    logs = (
+        f"<details class='processing-info'><summary>高级审计：内部日志路径</summary><ul>{audit}</ul></details>"
+        if audit else ""
+    )
     support_panels = []
     if item.get("focus"):
         support_panels.append(
@@ -2481,17 +2682,58 @@ def render_workspace(item: dict[str, Any], expanded: bool, index: int) -> str:
     if rollback_panel:
         support_panels.append(rollback_panel)
     support_html = f"<div class='workspace-grid'>{''.join(support_panels)}</div>" if support_panels else ""
+    links = item.get("reading_links", {})
+    actions = ""
+    if links:
+        from publish_result import FORMAT_NAMES
+
+        if item.get("terminal") != "completed" or any(
+            kind not in FORMAT_NAMES or href != quote(FORMAT_NAMES[kind], safe="-_.~")
+            for kind, href in links.items()
+        ):
+            raise ValueError("invalid reading link")
+        primary, *alternates = links.items()
+        actions = f"<div class='reading-actions'><a class='reading-cta' href='{esc(primary[1])}'>打开清洗稿</a>"
+        actions += "".join(f"<a href='{esc(href)}'>{esc(kind.upper())}</a>" for kind, href in alternates) + "</div>"
+    elif item.get("terminal") == "report_only":
+        actions = "<a class='reading-cta' href='#report-details'>查看报告</a>"
+    blockers = item.get("publication_blockers", [])
+    show_blocker = blockers and not item.get("review_summary", {}).get("review_candidate_count")
+    blocker = f"<p class='blocker-explanation'>{esc(blockers[0]['message'])}</p>" if show_blocker else ""
+    result_line = ""
+    if item.get("terminal") == "completed":
+        operations = summary.get("operations", 0)
+        result_line = f"本次改动 {operations} 处。" if operations else "没有需要删除的内容。"
+    elif item.get("terminal") == "report_only":
+        result_line = f"标题候选 {summary.get('title_candidates', 0)} 个，屏蔽词候选 {summary.get('blocked_candidates', 0)} 个。"
+    notes = f"<p class='result-note'>{esc(result_line)}</p>" if result_line else ""
+    comparison = ""
+    sample = item.get("comparison")
+    if item.get("terminal") == "completed" and sample:
+        marked = "".join(
+            f"<mark>{esc(run['text'])}</mark>" if run["kind"] == "proposed_delete" else esc(run["text"])
+            for run in sample["fragments"]
+        )
+        before = "\n".join(part for part in (esc(sample["left"]), marked, esc(sample["right"])) if part)
+        comparison = (
+            "<div class='change-proof'><section><h3>处理前</h3>"
+            f"<p>{before}</p></section><section><h3>清洗稿</h3><p>{esc(sample['after'])}</p></section></div>"
+        )
     return f"""
-<section class='workspace' id='workspace-{index}'>
-<div class='workspace-hero'>
+<section class='workspace' id='workspace-{index}' data-user-state='{esc(user_state["key"])}'>
+<header class='workspace-hero'>
   <div>
-    <h2>《{esc(Path(str(item.get('name') or '')).stem)}》</h2>
-    <p class='hero-copy'><b>下一步：</b>{esc(user_state.get('next_action'))}</p>
+    <div class='book-label'>{esc(Path(str(item.get('name') or '')).stem)}
+      <span class='state-badge state-{esc(user_state["key"])}'>{esc(user_state["label"])}</span></div>
+    <h1>{esc(user_state["headline"])}</h1>
+    <p class='hero-copy'>{esc(user_state["next_action"])}</p>
+    {blocker}{notes}{actions}
   </div>
-  <span class='state-badge state-{esc(user_state.get('key'))}'>{esc(user_state.get('label'))}</span>
-</div>
+  {RIVER}
+</header>
+{comparison}
 {render_exception_review(item, index)}
-<details class='audit-details'>
+<details class='audit-details' id='report-details'>
 <summary>技术审计与处理明细</summary>
 <p class='muted'>内部阶段、风险指标、ADF/AD 追踪号、精确锚点和回退命令集中在这里。</p>
 {render_completion_panel(item)}
@@ -2500,6 +2742,7 @@ def render_workspace(item: dict[str, Any], expanded: bool, index: int) -> str:
 ))}</div>
 {support_html}
 {render_processing_info(item)}
+{logs}
 {''.join(module_blocks)}
 </details>
 </section>
@@ -2528,10 +2771,8 @@ def render_html(data: dict[str, Any], title: str) -> str:
 </style>
 </head>
 <body>
+{MASTHEAD}
 <main class='page-shell'>
-<header class='page-header'>
-  <div><p class='eyebrow'>CML 小说清洗</p><h1>{esc(title)}</h1><p class='header-copy'>先读候选正文，再形成给 Agent 的复核请求。</p></div>
-</header>
 {workspace_html}
 </main>
 <script>

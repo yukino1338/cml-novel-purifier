@@ -6,15 +6,23 @@ import re
 import copy
 from typing import Any
 
+import ad_watermarks
 from ad_rules import (
     EMAIL_RE,
+    NAMED_SEARCH_RE,
+    READING_CODE_RE,
     SOURCE_MARKER_RE,
     domain_tokens,
+    fold_target_words,
+    has_bound_visit_locator,
     is_narrative_external_reference,
+    normalize_match_text,
     site_entities,
+    supported_promotion_pair,
 )
 
 
+MANY_CHAPTERS_THRESHOLD = 20
 KEEP_BASIS_SCHEMA = "cml.keep-basis.v1"
 KEEP_BASIS_TYPES = frozenset(
     {"narrative_context", "plot_dependency", "rule_false_positive"}
@@ -70,15 +78,20 @@ SEGMENT_REVIEW_GUARDS = frozenset(
 # mutation authorization evidence only when the same proposed segment also
 # contains an independently recognized locator.
 _SEGMENT_PROMOTION_RE = re.compile(
-    r"(?:防止失联|避免失联|备用(?:域名|网址|地址|站点)|请记住|"
+    r"(?:防止失联|避免失联|备用(?:域名|网址|地址|站点)|请记住|记住.{0,8}(?:域名|网址)|"
     r"永久(?:域名|网址|地址)|最新(?:域名|网址|地址)|"
-    r"请(?:访问|收藏|关注|加入|下载|联系)|"
-    r"下载地址|获取(?:后续|更新|全文)|更新最快|无弹窗|"
+    r"(?:请|欢迎)(?:访问|收藏|关注|加入|下载|联系|搜索)|"
+    r"站外(?:更新|阅读|获取)|下载地址|获取(?:后续|更新|全文)|更新最快|无弹窗|"
+    r"关注(?:微信公众号|公众号)|回复.{1,18}领取|"
     r"求(?:收藏|推荐|月票|打赏))",
     re.I,
 )
+# A recognised named search may begin with its own label. This expands only
+# the proposed boundary, never the evidence needed to authorise removal.
+_EDIT_CUE_RE = re.compile(r"全本无删减[，,](?=搜)|" + _SEGMENT_PROMOTION_RE.pattern, re.I)
 _CONTACT_LOCATOR_RE = re.compile(
-    r"(?:QQ|QQ群|微信|VX|vx|wx|公众号|书友群)\s*[:：]?\s*[A-Za-z0-9_\-]{4,}",
+    r"(?:QQ群?|微信(?:号)?|VX|WX|公众号|书友群)\s*[:：]?\s*[A-Za-z0-9_\-]{4,}"
+    r"|(?:公众号|书友群|阅读号)\s*[:：]?\s*[【「\[][^】」\]\s]{2,24}[】」\]]",
     re.I,
 )
 _AUTHOR_LABEL_RE = re.compile(
@@ -89,6 +102,21 @@ _GENERIC_HINT_LABEL_RE = re.compile(r"提示\s*[:：]?", re.I)
 _CLAUSE_SEPARATOR_RE = re.compile(r"[。！？；]")
 _NARRATIVE_ENDINGS = frozenset("。！？；")
 _SUBSTANTIVE_RE = re.compile(r"[A-Za-z0-9\u3400-\u4dbf\u4e00-\u9fff]")
+_ATTRIBUTION_RE = re.compile(r"^(?:本书|本文|全文)?(?:转载自|转自|来源于|(?:来源|出处)[:：]|由)")
+_NEGATED_PROMOTION_RE = re.compile(
+    r"(?:不要|不必|无需|切勿|禁止|别|并非|谢绝).{0,12}(?:访问|关注|领取|下载|添加|加入|搜索|联系)"
+)
+_SPEECH_LEAD = re.compile(
+    r"(?:(?<!作者有话)(?<!作者有话要)(?<!小)说|问|答|喊|(?<!阅)读|念|写|印|刻|叮嘱|告诉|提醒)(?:道|着|了|他|她|我|众人)?[ \t]*[：:]"
+)
+_CITATION_BEFORE_RE = re.compile(
+    r"(?:纸条|便签|告示|日记|屏幕|信里|证物|聊天记录)[^\n]{0,22}"
+    r"(?:写着|写道|显示|印着|记载|这句话)[^\w\n]*$"
+)
+_CITATION_AFTER_RE = re.compile(
+    r"^[ \t”」』。]*(?:\n[ \t]*){0,2}(?:这(?:张纸条|份证物|行字|条消息|段话|个链接)|"
+    r"(?:他|她|众人)把(?:纸条|便签|告示|证物)|(?:顺着|循着)(?:这个|这条|纸条上的)?(?:链接|网址))"
+)
 
 
 def _is_lower_sha256(value: object) -> bool:
@@ -131,6 +159,36 @@ def _has_external_locator(value: str) -> bool:
     )
 
 
+def external_evidence(value: str) -> tuple[bool, bool]:
+    """Compute concrete targeting and independent promotion from the same span."""
+    folded = fold_target_words(normalize_match_text(value))
+    named_search = NAMED_SEARCH_RE.search(folded)
+    reading_code = READING_CODE_RE.fullmatch(folded)
+    concrete = _has_external_locator(folded) or bool(named_search or reading_code)
+    intent = _has_promotion_intent(folded) or bool(
+        _ATTRIBUTION_RE.match(folded) and SOURCE_MARKER_RE.search(folded)
+    ) or bool(
+        reading_code or named_search and (folded.startswith("全本无删减") or "请搜索" in folded or "继续看" in folded)
+    )
+    if intent and not _SEGMENT_PROMOTION_RE.search(folded.replace("请访问", "")) and "请访问" in folded:
+        # A visit to a similarly named place is common in a story.
+        intent = has_bound_visit_locator(folded)
+    return concrete, intent
+
+
+def story_context_conflict(source: str, start: int, end: int) -> bool:
+    before = source[max(0, start - 160) : start]
+    before = re.sub(r"(?:(?:\n[ \t]*){1,2})?$", "", before.rstrip(" \t"))
+    after = source[end : end + 160]
+    # Match only directly adjacent citation text, through at most one blank line.
+    previous = before.rsplit("\n", 1)[-1].rstrip()
+    return bool(
+        _CITATION_BEFORE_RE.search(previous)
+        or (previous.endswith(("：", ":")) and _SPEECH_LEAD.search(previous))
+        or _CITATION_AFTER_RE.match(after)
+    )
+
+
 def _has_promotion_intent(value: str) -> bool:
     return bool(_SEGMENT_PROMOTION_RE.search(value))
 
@@ -139,9 +197,9 @@ def safe_external_segment(value: str) -> bool:
     """Return whether one exact segment has both mutation authorization gates."""
     return bool(
         value.strip()
-        and _has_external_locator(value)
-        and _has_promotion_intent(value)
+        and all(external_evidence(value))
         and not is_narrative_external_reference(value)
+        and not _NEGATED_PROMOTION_RE.search(value)
     )
 
 
@@ -164,13 +222,26 @@ def _move_right_over_space(value: str, index: int) -> int:
 def _external_suffix_has_no_trailing_narrative(value: str) -> bool:
     for separator in _CLAUSE_SEPARATOR_RE.finditer(value):
         remainder = value[separator.end() :]
-        if _substantive(remainder) and not safe_external_segment(remainder):
+        if _SUBSTANTIVE_RE.search(remainder) and not safe_external_segment(remainder):
             return False
     return True
 
 
+def _has_unbound_clause(value: str) -> bool:
+    """An invitation in one clause does not authorise deleting its neighbours."""
+    folded = fold_target_words(normalize_match_text(value))
+    clauses = [part for part in re.split(r"[。！？；，,;!]", folded) if _SUBSTANTIVE_RE.search(part)]
+    if len(clauses) < 2:
+        return False
+    return any(
+        not (any(external_evidence(part)) or SOURCE_MARKER_RE.search(part)
+             or part in {"全本无删减", "仅供学习交流"})
+        for part in clauses
+    )
+
+
 def _starts_with_external_frame(value: str) -> bool:
-    intent = _SEGMENT_PROMOTION_RE.search(value)
+    intent = _EDIT_CUE_RE.search(value)
     if intent is None:
         return False
     leading = value[: intent.start()]
@@ -196,7 +267,7 @@ def propose_edit_segments(value: str) -> tuple[str, list[tuple[str, int, int]]] 
     if SOURCE_MARKER_RE.search(value):
         return None
 
-    intent = _SEGMENT_PROMOTION_RE.search(value)
+    intent = _EDIT_CUE_RE.search(value)
     if intent is None:
         return None
 
@@ -262,13 +333,12 @@ def propose_edit_segments(value: str) -> tuple[str, list[tuple[str, int, int]]] 
                 ],
             )
 
-    # Standalone middle clause.  Retain the right delimiter and include the
-    # left delimiter in the external segment, so no replacement punctuation is
-    # invented by the scanner.
+    # The narrator's terminal punctuation belongs to the preceding sentence.
+    # Delete the invitation together with its own terminal punctuation.
     separators = list(_CLAUSE_SEPARATOR_RE.finditer(value))
     for left, right in zip(separators, separators[1:]):
-        delete_start = left.start()
-        delete_end = right.start()
+        delete_start = left.end()
+        delete_end = right.end()
         if (
             delete_start > 0
             and delete_end > delete_start
@@ -653,6 +723,9 @@ def delete_eligibility(
     protection_conflict: bool = False,
     formal_blockers: list[str] | tuple[str, ...] = (),
     projection_truncated: bool = False,
+    source_text: str | None = None,
+    protected_terms: list[str] | tuple[str, ...] = (),
+    watermarks: dict[int, ad_watermarks.Mark] | None = None,
 ) -> dict[str, Any]:
     """Return the sole Python authority projected into review UIs."""
     blockers: list[str] = []
@@ -681,14 +754,86 @@ def delete_eligibility(
 
     guard = candidate.get("mutation_guard")
     plan = candidate.get("edit_plan")
-    plan_valid = False
+    normalized_plan = None
     if plan is not None:
         try:
-            normalize_edit_plan(plan, candidate)
-            plan_valid = True
+            normalized_plan = normalize_edit_plan(plan, candidate)
         except ValueError:
             blockers.append("edit_plan_invalid")
     mixed = guard in SEGMENT_REVIEW_GUARDS or plan is not None
+    facts: list[dict[str, Any]] = []
+    normalized_terms = [normalize_match_text(term) for term in protected_terms]
+    units: dict[int, list[dict[str, Any]]] = {}
+    if isinstance(anchors, list):
+        for anchor in anchors:
+            if isinstance(anchor, dict) and type(anchor.get("promotion_unit")) is int:
+                units.setdefault(anchor["promotion_unit"], []).append(anchor)
+    valid_units = {
+        unit for unit, members in units.items()
+        if len(members) == 2 and _valid_promotion_unit(unit, members[0], members[1], source_text)
+    }
+    if isinstance(anchors, list):
+        for index, anchor in enumerate(anchors):
+            if not isinstance(anchor, dict) or not isinstance(anchor.get("original"), str):
+                blockers.append("missing_bound_occurrence")
+                continue
+            value = anchor["original"]
+            fragment = value
+            if normalized_plan is not None:
+                occurrence = normalized_plan["occurrence_plans"][index]
+                fragment = "".join(
+                    value[segment["relative_start"] : segment["relative_end"]]
+                    for segment in occurrence["segments"] if segment["kind"] == "external_ad"
+                )
+            start, end = anchor.get("offset"), anchor.get("end")
+            span_blockers: list[str] = []
+            if source_text is not None and (
+                type(start) is not int or type(end) is not int
+                or not 0 <= start < end <= len(source_text) or source_text[start:end] != value
+            ):
+                span_blockers.append("occurrence_source_mismatch")
+            elif anchor.get("story_context_conflict") or (
+                source_text is not None and story_context_conflict(source_text, start, end)
+            ):
+                span_blockers.append("narrative_context")
+            target, promotion = external_evidence(fragment)
+            unit = anchor.get("promotion_unit")
+            mark = watermarks.get(start) if watermarks and type(start) is int else None
+            structural = (
+                source_text is not None and mark is not None and mark.line == anchor.get("line")
+                and mark.end == end and not mixed and not guard and unit is None
+            )
+            if unit is not None:
+                if type(unit) is int and unit in valid_units and not mixed:
+                    target = promotion = True
+                else:
+                    span_blockers.append("promotion_unit_incomplete_or_stale")
+            if structural:
+                target = promotion = True
+            if (is_narrative_external_reference(fragment) or _NEGATED_PROMOTION_RE.search(fragment)
+                    or (not structural and _SPEECH_LEAD.search(value))):
+                span_blockers.append("narrative_context")
+            if not structural and unit is None and target and promotion and _has_unbound_clause(fragment):
+                span_blockers.append("narrative_context")
+            if not (target and promotion):
+                span_blockers.append("insufficient_bound_evidence")
+            if normalized_terms:
+                normalized = normalize_match_text(fragment)
+                # Even overlapping hits must be wholly inside the verified
+                # title slot. An identical term in the destination still blocks.
+                left, right = mark.title_span if structural and mark.title_span else (0, 0)
+                if any(term and term in normalized and (
+                    normalized.find(term) < left or normalized.rfind(term) + len(term) > right
+                ) for term in normalized_terms):
+                    span_blockers.append("protection_conflict")
+            blockers.extend(span_blockers)
+            facts.append({
+                "anchor_id": anchor.get("anchor_id"), "bound_target": target,
+                "independent_promotion": promotion, "scope": "segment" if mixed else "whole",
+                "blockers": list(dict.fromkeys(span_blockers)),
+                "characters": len(fragment),
+                **({"layout_evidence": mark.method, "group_line": mark.group} if structural else {}),
+            })
     whole_blockers = list(blockers)
     if mixed:
         whole_blockers.append("mixed_whole_block")
@@ -700,12 +845,12 @@ def delete_eligibility(
         for blocker in blockers
         if blocker not in {"mixed_whole_block", "mutation_guard"}
     ]
-    if not plan_valid:
+    if normalized_plan is None:
         segment_blockers.append("edit_plan_missing_or_invalid")
     segment_delete_allowed = bool(
         module == "ads"
         and mixed
-        and plan_valid
+        and normalized_plan is not None
         and not segment_blockers
     )
     return {
@@ -722,7 +867,47 @@ def delete_eligibility(
             if mixed
             else ""
         ),
+        "occurrence_evidence": facts,
     }
+
+
+def _valid_promotion_unit(
+    unit: int, first: dict[str, Any], second: dict[str, Any], source: str | None,
+) -> bool:
+    left, right = first.get("original"), second.get("original")
+    first_end, second_start = first.get("end"), second.get("offset")
+    first_line, second_line = first.get("line"), second.get("line")
+    if (
+        not isinstance(left, str) or not isinstance(right, str)
+        or type(first_end) is not int or type(second_start) is not int
+        or type(first_line) is not int or type(second_line) is not int
+        or unit != first.get("offset") or not 0 <= unit < first_end < second_start
+        or second_line - first_line not in {1, 2}
+        or first.get("chapter", first.get("locator")) != second.get("chapter", second.get("locator"))
+    ):
+        return False
+    if source is not None and not re.fullmatch(r"[ \t]*\n(?:[ \t]*\n)?[ \t]*", source[first_end:second_start]):
+        return False
+    return supported_promotion_pair(left, right)
+
+
+def independent_review_reasons(decisions: list[dict[str, Any]], source_length: int) -> list[str]:
+    """Check the scope of one complete application, regardless of review batching."""
+    planned = [row for row in decisions if row["verdict"] == "delete"]
+    chapters = {
+        anchor["chapter"]["index"]
+        for row in planned for anchor in row.get("anchors", [])
+        if isinstance(anchor.get("chapter"), dict) and type(anchor["chapter"].get("index")) is int
+    }
+    characters = sum(
+        fact["characters"] for row in planned for fact in row.get("deletion_evidence", [])
+    )
+    reasons = []
+    if len(chapters) >= MANY_CHAPTERS_THRESHOLD:
+        reasons.append("many_chapters")
+    if source_length > 0 and characters >= 512 and 50 * characters >= source_length:
+        reasons.append("large_deletion_share")
+    return reasons
 
 
 def subset_edit_plan_for_rollback(

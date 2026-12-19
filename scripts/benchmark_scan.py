@@ -218,7 +218,7 @@ def measure_once(size_bytes: int, workload: str, scope: str, seed: int) -> dict[
     text = str(generated["text"])
     chapters = list(generated["chapters"])
     input_sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
-    scan_ads.feature_bits.cache_clear()
+    scan_ads.packed_feature_bits.cache_clear()
     started = perf_counter()
     candidates, summary = scan_ads.scan_candidates(
         text,
@@ -576,14 +576,14 @@ def main() -> None:
 
     if args.baseline:
         report["baseline_comparison"] = compare_baseline(report, _load_json(args.baseline))
+    if args.output:
+        write_json(args.output.resolve(), report)
     if args.freeze_baseline:
         violations = validate_frozen_report(report)
         if violations:
             parser.error("; ".join(violations))
         report["kind"] = "frozen-scan-benchmark-baseline"
         write_json(args.freeze_baseline.resolve(), report)
-    if args.output:
-        write_json(args.output.resolve(), report)
     print(json.dumps(report, ensure_ascii=False, indent=2))
 
     failed = report["objectives"]["status"] == "failed"

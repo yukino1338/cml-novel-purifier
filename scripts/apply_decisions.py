@@ -20,11 +20,14 @@ from common import (
     write_utf8,
 )
 from finalize_ad_decisions import (
+    bound_profile_terms,
     compile_formal_decisions,
+    validate_bound_review_manifest,
     validate_current_draft_provenance,
 )
 from make_ad_decisions import load_current_ad_candidates, read_ads_scan_report
 import ad_decision_policy
+import ad_review_protocol
 
 
 MUTATING_VERDICTS = {"delete"}
@@ -395,8 +398,6 @@ def validate_formal_ad_provenance(
         or stage.get("formal_reviews_sha256") != reviews_sha256
     ):
         raise ValueError("formal decision provenance reviews SHA is stale")
-    reviews = load_jsonl(reviews_path)
-
     draft_value = formal_report.get("draft")
     if not isinstance(draft_value, str) or not draft_value:
         raise ValueError("formal decision provenance draft path is missing")
@@ -419,6 +420,16 @@ def validate_formal_ad_provenance(
 
     validate_formal_identity(formal_report, draft_provenance, label="report")
     validate_formal_identity(stage, draft_provenance, label="stage")
+    validate_bound_review_manifest(workspace, scan_report, draft_provenance)
+    merged_reviews = ad_review_protocol.merge_review_pages(workspace, candidates)
+    if ad_review_protocol.jsonl_bytes(merged_reviews) != reviews_path.read_bytes():
+        raise ValueError("merged_reviews_drift")
+    bundle_sha256 = ad_review_protocol.review_bundle_sha256(workspace)
+    if (
+        bundle_sha256 != formal_report.get("review_bundle_sha256")
+        or bundle_sha256 != stage.get("review_bundle_sha256")
+    ):
+        raise ValueError("formal review page bundle identity is stale")
 
     validate_decision_set(decisions, require_identity=True)
     for decision in decisions:
@@ -426,10 +437,12 @@ def validate_formal_ad_provenance(
     try:
         compiled = compile_formal_decisions(
             candidates,
-            reviews,
+            merged_reviews,
             drafts,
             scan_id=str(scan_id),
             provenance=draft_provenance,
+            source_text=read_utf8(input_path),
+            protected_terms=bound_profile_terms(workspace, draft_provenance),
         )
     except ValueError as error:
         raise ValueError("formal decision provenance cannot be recompiled") from error
@@ -443,6 +456,7 @@ def validate_formal_ad_provenance(
         "formal_decisions": decisions_rel,
         "formal_decisions_sha256": decisions_sha256,
         "formal_reviews_sha256": reviews_sha256,
+        "review_bundle_sha256": bundle_sha256,
         "formal_draft_sha256": draft_sha256,
         "scan_id": scan_id,
         "candidate_set_sha256": candidate_set_sha256,
@@ -632,10 +646,13 @@ def collect_operations(
 
 
 def apply_operations(text: str, operations: list[Operation]) -> str:
-    updated = text
-    for op in sorted(operations, key=lambda item: item.start, reverse=True):
-        updated = updated[: op.start] + op.replacement + updated[op.end :]
-    return updated
+    pieces = []
+    cursor = 0
+    for op in sorted(operations, key=lambda item: item.start):
+        pieces.extend((text[cursor:op.start], op.replacement))
+        cursor = op.end
+    pieces.append(text[cursor:])
+    return "".join(pieces)
 
 
 def log_operations(

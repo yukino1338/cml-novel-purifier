@@ -135,9 +135,29 @@ VISIT_PROMOTION_FRAME_RE = re.compile(
     r"(?:作者(?:荐|推荐)|喜欢小说的|站外(?:更新|阅读|获取|提示))"
 )
 GENERIC_DOMAIN_RE = re.compile(
-    r"(?<![a-z0-9_-])(?:www\.)?([a-z0-9][a-z0-9_-]{1,62}\.(?:com|net|cn|org|cc|top|xyz|vip))(?![a-z0-9_-])",
+    r"(?<![a-z0-9_.-])((?:[a-z0-9][a-z0-9-]{0,62}\.){1,16}"
+    r"(?:com|net|cn|org|cc|top|xyz|vip))(?![a-z0-9_-]|\.[a-z0-9-])",
     re.I,
 )
+AUTHOR_NOTE_RE = re.compile(
+    r"作者(?:的话|有话说)|(?<![a-z])p(?:s|\.s\.?)(?=[:：]|[\u3400-\u9fff]|$)|求收藏|求推荐|求月票|打赏",
+    re.I,
+)
+NAMED_SEARCH_RE = re.compile(
+    r"(?:请搜索|搜(?:索)?)[「【\[](?P<bracket>[^」】\]\r\n]{2,24})[」】\]](?=继续看|阅读|获取|回复|[,，。！!]|$)"
+    r"|请搜索(?P<name>[\u3400-\u9fff]{2,16}(?:书屋|书城|阅读|小说|书斋))(?=[,，。！!]|$)"
+)
+CHANNEL_FOLLOW_RE = re.compile(r"关注(?:微信)?公众号[【「\[][^】」\]\r\n]{2,24}[】」\]]")
+REPLY_TO_READ_RE = re.compile(r"^(?:请)?(?:回复|发送)[\u3400-\u9fffA-Za-z0-9]{1,18}(?:领取|获取)(?:完整版|全文|后续|更新)[。！!]*$")
+READING_CODE_RE = re.compile(
+    r"^请(?:在|到)(?:阅读器|读书软件)输入[『「【\[]?([\u3400-\u9fffA-Za-z0-9_-]{3,24})[』」】\]]?"
+    r"(?:取得续章|解锁下一章|查看后续)[。！!]*$"
+)
+_TARGET_WORDS = {
+    re.compile("[ \t\u200b\u200c\u200d·★＊*]{0,3}".join(word)): word
+    for word in ("关注", "公众号", "请访问", "请搜索", "领取")
+}
+_HAS_TARGET_SEPARATOR_RE = re.compile(r"[ \t\u200b\u200c\u200d·★＊*]")
 EMAIL_RE = re.compile(r"[a-z0-9._%+\-]+@([a-z0-9.\-]+\.[a-z]{2,})", re.I)
 NARRATIVE_EXTERNAL_REFERENCE_RE = re.compile(
     r"(?:剧情|场景|线索|证物|调查记录|旧邮箱|旧日志|并非邀请|没有发出联系请求|封存|本地档案)"
@@ -145,7 +165,8 @@ NARRATIVE_EXTERNAL_REFERENCE_RE = re.compile(
 )
 QUOTED_EXTERNAL_REFERENCE_RE = re.compile(
     r"[“「『\"'][^”」』\"'\n]{0,320}"
-    r"(?:https?://|www\.|[A-Za-z0-9._%+\-]+@|请访问|联系|下载)"
+    r"(?:https?://|www\.|[A-Za-z0-9._%+\-]+@|请访问|联系|下载|"
+    r"关注(?:微信)?公众号|请加入|书友群|请搜索|搜(?:索)?[「【\[]|备用域名)"
     r"[^”」』\"'\n]{0,320}[”」』\"']",
     re.I,
 )
@@ -162,8 +183,46 @@ def fold_external_text(value: str) -> str:
     return re.sub(r"([A-Za-z0-9])\s*(?:点|點|．|。)\s*([A-Za-z0-9])", r"\1.\2", folded)
 
 
+def fold_target_words(value: str) -> str:
+    if _HAS_TARGET_SEPARATOR_RE.search(value) and ("关" in value or "公" in value or "请" in value or "领" in value):
+        for pattern, word in _TARGET_WORDS.items():
+            value = pattern.sub(word, value)
+    return value
+
+
+def mapped_target_view(value: str) -> tuple[str, list[tuple[int, int]]]:
+    """Map display matches back to v1 without using view indices as edit coordinates."""
+    folded = []
+    spans = []
+    for index, char in enumerate(value):
+        fragment = unicodedata.normalize("NFKC", char)
+        folded.append(fragment)
+        spans.extend([(index, index + 1)] * len(fragment))
+    text = "".join(folded)
+    for pattern, word in _TARGET_WORDS.items():
+        for hit in reversed(list(pattern.finditer(text))):
+            start, end = hit.span()
+            selected = [spans[i] for i in range(start, end) if not _HAS_TARGET_SEPARATOR_RE.fullmatch(text[i])]
+            text = text[:start] + word + text[end:]
+            spans[start:end] = selected
+    return text, spans
+
+
+def supported_promotion_pair(left: str, right: str) -> bool:
+    if is_narrative_external_reference(left) or is_narrative_external_reference(right):
+        return False
+    first = fold_target_words(normalize_match_text(left))
+    second = fold_target_words(normalize_match_text(right))
+    return bool(CHANNEL_FOLLOW_RE.fullmatch(first.strip("，。！!")) and REPLY_TO_READ_RE.fullmatch(second))
+
+
 def normalize_match_text(value: str) -> str:
     return re.sub(r"\s+", "", fold_external_text(value)).lower()
+
+
+NORMALIZED_SITE_ALIASES = tuple(
+    (spec.key, tuple(normalize_match_text(alias) for alias in spec.aliases)) for spec in SITE_SPECS
+)
 
 
 def domain_tokens(value: str) -> set[str]:
@@ -172,6 +231,8 @@ def domain_tokens(value: str) -> set[str]:
 
 
 def domain_tokens_from_normalized(normalized: str) -> set[str]:
+    if "." not in normalized:
+        return set()
     domains = {match.group(1).lower() for match in GENERIC_DOMAIN_RE.finditer(normalized)}
     domains.update(match.group(1).lower() for match in EMAIL_RE.finditer(normalized))
     return domains
@@ -184,11 +245,13 @@ def site_entities(value: str) -> set[str]:
 
 def site_entities_from_normalized(normalized: str) -> set[str]:
     entities = {
-        spec.key
-        for spec in SITE_SPECS
-        if any(normalize_match_text(alias) in normalized for alias in spec.aliases)
+        key for key, aliases in NORMALIZED_SITE_ALIASES
+        if any(alias in normalized for alias in aliases)
     }
     for domain in domain_tokens_from_normalized(normalized):
+        # Keep grouping compatible with the existing site keys. The full host
+        # remains available to locator detection and exact source evidence.
+        domain = ".".join(domain.split(".")[-2:])
         stem = domain.split(".", 1)[0]
         mapped = next(
             (

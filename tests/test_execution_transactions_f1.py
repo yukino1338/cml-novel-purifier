@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 import apply_decisions  # noqa: E402
 import common  # noqa: E402
+from tests.support_formal_ads import write_test_review_pages  # noqa: E402
 import finalize_ad_decisions  # noqa: E402
 import make_ad_decisions  # noqa: E402
 import normalize_layout  # noqa: E402
@@ -212,7 +213,7 @@ class ExecutionTransactionsF1Tests(unittest.TestCase):
                     True,
                 ),
             )
-            common.write_jsonl(workspace / "decisions/ads_agent_reviews.jsonl", [])
+            write_test_review_pages(workspace, [])
             assert_locked_before(
                 workspace,
                 finalize_ad_decisions,

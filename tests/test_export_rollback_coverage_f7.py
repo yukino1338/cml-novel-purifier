@@ -79,6 +79,8 @@ class ExportCoverageF7Tests(unittest.TestCase):
             "layout_config_sha256": "1" * 64,
             "parent_path": "versions/applied.txt",
             "parent_sha256": parent_sha,
+            "review_bundle_sha256": "b" * 64,
+            "independent_residual_sha256": scan_identity.canonical_json_sha256(self.independent_scan()),
             **runtime_identity,
         }
         manifest: dict[str, object] = {
@@ -94,6 +96,7 @@ class ExportCoverageF7Tests(unittest.TestCase):
                     "apply_output_sha256": "e" * 64,
                     "layout_run_id": "f" * 32,
                     "layout_config_sha256": "1" * 64,
+                    "review_bundle_sha256": "b" * 64,
                     "report": "report/verify.json",
                     "attestation": attestation,
                     **runtime_identity,
@@ -109,6 +112,13 @@ class ExportCoverageF7Tests(unittest.TestCase):
         }
         return manifest, attestation
 
+    @staticmethod
+    def independent_scan() -> dict[str, object]:
+        return {
+            **export_outputs.residual_audit.scan_lines("正文"),
+            "input_sha256": "a" * 64,
+        }
+
     def require_attestation(
         self,
         manifest: dict[str, object],
@@ -123,7 +133,7 @@ class ExportCoverageF7Tests(unittest.TestCase):
             input_path.write_text("正文", encoding="utf-8")
             report_path = workspace / "report.json"
             report = (
-                {"status": "passed", "attestation": attestation}
+                {"status": "passed", "attestation": attestation, "independent_residual_scan": self.independent_scan()}
                 if report_override is None
                 else report_override
             )
@@ -140,6 +150,7 @@ class ExportCoverageF7Tests(unittest.TestCase):
                 mock.patch.object(export_outputs, "load_manifest", return_value=manifest),
                 mock.patch.object(export_outputs, "sha256_file", return_value="a" * 64),
                 mock.patch.object(export_outputs, "resolve_in_workspace", side_effect=resolve),
+                mock.patch.object(export_outputs.ad_review_protocol, "review_bundle_sha256", return_value="b" * 64),
             ):
                 return export_outputs.require_export_attestation(workspace, input_path)
 
@@ -169,6 +180,8 @@ class ExportCoverageF7Tests(unittest.TestCase):
         reject(lambda _m, a: a.update(parent_sha256="stale"), "stale parent_sha256")
         reject(lambda m, _a: m["artifacts"].pop("report/verify.json"), "report is not a committed")  # type: ignore[union-attr]
         reject(lambda _m, _a: None, "does not match", report_override={"status": "failed"})
+        reject(lambda _m, a: a.update(independent_residual_sha256="0" * 64), "independent residual")
+        reject(lambda _m, a: a.update(review_bundle_sha256="0" * 64), "stale review_bundle_sha256")
 
     def test_names_paths_profiles_and_identity_cover_all_decisions(self) -> None:
         with self.assertRaises(ValueError):

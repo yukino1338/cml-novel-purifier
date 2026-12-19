@@ -25,18 +25,18 @@ from tests.support_formal_ads import formalize_ads  # noqa: E402
 class VerifyAttestationF3Tests(unittest.TestCase):
     def make_applied_workspace(self, root: Path) -> Path:
         source = root / "sample-a.txt"
-        source.write_text("第一章 起点\n广告甲\n" + "正文甲。" * 20 + "\n", encoding="utf-8")
+        source.write_text("第一章 起点\n请访问 reader.example.org 获取更新。\n" + "正文甲。" * 180 + "\n", encoding="utf-8")
         workspace = preprocess.run(source)
         input_path = workspace / "versions/v1_preprocessed.txt"
         text = input_path.read_text(encoding="utf-8")
-        start = text.index("广告甲")
+        start = text.index("请访问 reader.example.org 获取更新。")
         formalize_ads(
             workspace,
             [
                 {
                     "candidate_id": "AD-0001",
                     "offset": start,
-                    "original": "广告甲",
+                    "original": "请访问 reader.example.org 获取更新。",
                     "review": {"reason": "测试广告"},
                 }
             ],

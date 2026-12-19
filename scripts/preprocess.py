@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import codecs
+from collections import Counter
 import hashlib
 import json
 from pathlib import Path
@@ -115,23 +116,25 @@ def _is_abnormal_punctuation(char: str) -> bool:
 def text_quality(text: str) -> tuple[float, dict[str, int | float]]:
     length = len(text)
     denominator = max(1, length)
-    replacement_count = text.count("\ufffd")
-    control_count = sum(
-        unicodedata.category(char) == "Cc" and char not in {"\n", "\r", "\t"}
-        for char in text
+    # Classify each distinct code point once, weighting it by its full frequency.
+    counts = Counter(text)
+    categories: Counter[str] = Counter()
+    for char, count in counts.items():
+        categories[unicodedata.category(char)] += count
+    replacement_count = counts["\ufffd"]
+    control_count = categories["Cc"] - counts["\n"] - counts["\r"] - counts["\t"]
+    invalid_unicode_count = categories["Cn"] + categories["Cs"]
+    private_use_count = categories["Co"]
+    abnormal_punctuation_count = sum(
+        n for char, n in counts.items() if _is_abnormal_punctuation(char)
     )
-    invalid_unicode_count = sum(
-        unicodedata.category(char) in {"Cn", "Cs"} for char in text
-    )
-    private_use_count = sum(unicodedata.category(char) == "Co" for char in text)
-    abnormal_punctuation_count = sum(_is_abnormal_punctuation(char) for char in text)
-    punctuation_count = sum(unicodedata.category(char).startswith("P") for char in text)
-    cjk_count = sum(_is_cjk(char) for char in text)
+    punctuation_count = sum(n for cat, n in categories.items() if cat.startswith("P"))
+    cjk_count = sum(n for char, n in counts.items() if _is_cjk(char))
     unexpected_script_count = sum(
-        _is_unexpected_east_asian_script(char) for char in text
+        n for char, n in counts.items() if _is_unexpected_east_asian_script(char)
     )
-    text_char_count = sum(unicodedata.category(char)[0] in {"L", "N"} for char in text)
-    non_whitespace_count = sum(not char.isspace() for char in text)
+    text_char_count = sum(n for cat, n in categories.items() if cat[0] in {"L", "N"})
+    non_whitespace_count = length - sum(n for char, n in counts.items() if char.isspace())
     mojibake_marker_count = sum(
         text.count(marker) for marker in ("锟斤拷", "烫烫烫", "鈥", "銆")
     )
@@ -206,13 +209,10 @@ def _healthy_candidate(candidate: dict[str, Any]) -> bool:
     )
 
 
-def _decoded_blocker(text: str) -> str | None:
-    if "\ufffd" in text:
+def _decoded_blocker(metrics: dict[str, int | float]) -> str | None:
+    if metrics["replacement_char_count"]:
         return "replacement_character"
-    if any(
-        unicodedata.category(char) == "Cc" and char not in {"\n", "\r", "\t"}
-        for char in text
-    ):
+    if metrics["control_char_count"]:
         return "disallowed_control_character"
     return None
 
@@ -251,7 +251,7 @@ def detect_and_decode(
         if text is None:
             detection["blocked_reason"] = "no_strict_decoder"
             return None, detection
-        blocker = _decoded_blocker(text)
+        blocker = _decoded_blocker(candidate["metrics"])
         if blocker is not None:
             detection["blocked_reason"] = blocker
             return None, detection
@@ -275,7 +275,7 @@ def detect_and_decode(
         if text is None:
             detection["blocked_reason"] = "no_strict_decoder"
             return None, detection
-        blocker = _decoded_blocker(text)
+        blocker = _decoded_blocker(candidate["metrics"])
         if blocker is not None:
             detection["blocked_reason"] = blocker
             return None, detection
@@ -306,7 +306,7 @@ def detect_and_decode(
 
     utf8 = next((item for item in decoded if item[0] == "utf-8"), None)
     if utf8 is not None:
-        blocker = _decoded_blocker(utf8[1])
+        blocker = _decoded_blocker(utf8[2]["metrics"])
         if blocker is not None:
             detection["blocked_reason"] = blocker
             return None, detection
@@ -325,7 +325,7 @@ def detect_and_decode(
         return utf8[1], detection
 
     distinct_texts = {text for _, text, _ in decoded}
-    decoded_blockers = {_decoded_blocker(text) for _, text, _ in decoded}
+    decoded_blockers = {_decoded_blocker(item["metrics"]) for _, _, item in decoded}
     if len(decoded_blockers) == 1 and None not in decoded_blockers:
         detection["blocked_reason"] = decoded_blockers.pop()
         return None, detection
@@ -374,17 +374,23 @@ def decode_bytes(raw: bytes, encoding: str | None = None) -> tuple[str, str, int
 
 
 def normalize_text(text: str) -> tuple[str, dict[str, Any]]:
-    blocker = _decoded_blocker(text)
+    return _normalize_text(text, text_quality(text)[1])
+
+
+def _normalize_text(
+    text: str, quality: dict[str, int | float]
+) -> tuple[str, dict[str, Any]]:
+    blocker = _decoded_blocker(quality)
     if blocker is not None:
         raise ValueError(f"preprocessing blocked: {blocker}")
-    zero_width_by_codepoint = {
-        f"U+{ord(char):04X}": text.count(char)
-        for char in sorted(ZERO_WIDTH)
-        if text.count(char)
-    }
+    zero_width_by_codepoint = {}
+    for char in sorted(ZERO_WIDTH):
+        if count := text.count(char):
+            zero_width_by_codepoint[f"U+{ord(char):04X}"] = count
+    crlf_count = text.count("\r\n")
     metrics: dict[str, Any] = {
-        "crlf_count": text.count("\r\n"),
-        "cr_count": text.count("\r") - text.count("\r\n"),
+        "crlf_count": crlf_count,
+        "cr_count": text.count("\r") - crlf_count,
         "unicode_line_separator_count": text.count("\u2028"),
         "unicode_paragraph_separator_count": text.count("\u2029"),
         "zero_width_removed": sum(zero_width_by_codepoint.values()),
@@ -393,14 +399,16 @@ def normalize_text(text: str) -> tuple[str, dict[str, Any]]:
             ("\r", "\n", "\u2028", "\u2029")
         ),
     }
-    text = (
+    normalized = (
         text.replace("\r\n", "\n")
         .replace("\r", "\n")
         .replace("\u2028", "\n")
         .replace("\u2029", "\n")
     )
 
-    normalized = "".join(char for char in text if char not in ZERO_WIDTH)
+    if zero_width_by_codepoint:
+        for char in ZERO_WIDTH:
+            normalized = normalized.replace(char, "")
     metrics["line_count"] = normalized.count("\n") + (1 if normalized else 0)
     metrics["char_count"] = len(normalized)
     metrics["output_has_final_lf"] = normalized.endswith("\n")
@@ -408,9 +416,8 @@ def normalize_text(text: str) -> tuple[str, dict[str, Any]]:
     metrics["replacement_char_density"] = metrics["replacement_char_count"] / max(
         1, metrics["char_count"]
     )
-    metrics["private_use_char_count"] = sum(
-        unicodedata.category(char) == "Co" for char in normalized
-    )
+    # Line endings and zero-width characters never include private-use code points.
+    metrics["private_use_char_count"] = quality["private_use_char_count"]
     return normalized, metrics
 
 
@@ -514,7 +521,12 @@ def run(
             "replacement_char_density": 0.0,
         }
     else:
-        normalized, metrics = normalize_text(decoded)
+        quality = next(
+            item["metrics"]
+            for item in detection["candidates"]
+            if item["encoding"] == detection["selected_encoding"]
+        )
+        normalized, metrics = _normalize_text(decoded, quality)
         metrics["decode_replacement_count"] = 0
         metrics["detected_encoding"] = detection["selected_encoding"]
         metrics["raw_size_bytes"] = len(raw)

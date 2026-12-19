@@ -228,7 +228,7 @@ class P0RegressionRedTests(unittest.TestCase):
                     },
                 },
             )
-            source = "第一章 起点\n正文甲。\n访问 https://reader.example/path\n正文乙。\n"
+            source = "第一章 起点\n正文甲。\n请访问 https://reader.example.org/path 获取更新。\n请下载 via.example.org 全文。\n"
             source_path = workspace / "versions/v1_preprocessed.txt"
             output_path = workspace / "versions/v2_ads_removed.txt"
             operations_path = workspace / "logs/operations.jsonl"
@@ -245,12 +245,12 @@ class P0RegressionRedTests(unittest.TestCase):
                         "candidate_id": "AD-0001",
                         "anchors": [
                             {
-                                "offset": source.index("https://reader.example/path"),
-                                "original": "https://reader.example/path",
+                                "offset": source.index("请访问 https://reader.example.org/path 获取更新。"),
+                                "original": "请访问 https://reader.example.org/path 获取更新。",
                             },
                             {
-                                "offset": source.index("正文乙"),
-                                "original": "正文乙",
+                                "offset": source.index("请下载 via.example.org 全文。"),
+                                "original": "请下载 via.example.org 全文。",
                             },
                         ],
                     }
@@ -262,7 +262,7 @@ class P0RegressionRedTests(unittest.TestCase):
             # input drift that apply must reject before it can create a partial
             # output or append an operation log.
             source_path.write_text(
-                source.replace("正文乙。", "正文丙。"), encoding="utf-8"
+                source.replace("via.example.org", "new.example.org"), encoding="utf-8"
             )
             bind_current_head(workspace, "versions/v1_preprocessed.txt")
             source_before = source_path.read_bytes()
@@ -521,7 +521,7 @@ class P0RegressionRedTests(unittest.TestCase):
                     },
                 },
             )
-            original = "第一章 起点\n正文甲。\n"
+            original = "第一章 起点\n请访问 reader.example.org 获取更新。\n"
             cleaned = "第一章 起点\n"
             input_path = workspace / "versions/v1_preprocessed.txt"
             output_path = workspace / "versions/v2_ads_removed.txt"

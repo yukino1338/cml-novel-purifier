@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from itertools import groupby
 import re
 from pathlib import Path
 from typing import Any
@@ -98,7 +99,7 @@ def parse_cn_number(value: str) -> int | None:
     return total + section + number
 
 
-def match_chapter(line: str) -> dict[str, Any] | None:
+def match_chapter(line: str, *, structured: bool = False) -> dict[str, Any] | None:
     stripped = line.strip()
     if not stripped or len(stripped) > 80:
         return None
@@ -116,7 +117,7 @@ def match_chapter(line: str) -> dict[str, Any] | None:
         rest = (data.get("rest") or "").strip()
         if rest and len(rest) > 45:
             return None
-        if rest and BODY_PUNCTUATION_RE.search(rest):
+        if rest and not structured and BODY_PUNCTUATION_RE.search(rest):
             return None
         num = data.get("num")
         number = parse_cn_number(num) if num else None
@@ -306,12 +307,71 @@ def estimate_structure_confidence(
     }
 
 
+def _divided_headings(lines: list[str]) -> set[int]:
+    """Permit punctuation only in numbered runs with the same printed rule."""
+    run: list[int] = []
+    confirmed: set[int] = set()
+    previous = None
+    for i in range(2, len(lines) - 1):
+        if lines[i-1].strip() or lines[i+1].strip():
+            continue
+        rule = lines[i-2].strip()
+        if not re.fullmatch(r"-{6,48}|={6,48}", rule):
+            continue
+        title = lines[i].strip()
+        match = re.fullmatch(r"第([0-9]{1,6})章[ \t]+.{1,45}", title)
+        if not match or CATALOG_TRAP_RE.search(title):
+            run.clear()
+            continue
+        number = int(match[1])
+        if previous != (rule, number - 1):
+            run.clear()
+        run.append(i)
+        previous = (rule, number)
+        if len(run) >= 3:
+            confirmed.update(run[-3:])
+    return confirmed
+
+
+def _multipart_headings(lines: list[str]) -> set[int]:
+    """Recognize sequences such as 一、二 or 上、中、下, never an isolated suffix."""
+    pattern = re.compile(rf"第([{CN_NUMBER_CHARS}]{{1,10}})章[ \t]+([^“”「」]{{1,45}}?)(?:（([上中下一二三四五六七八九十])）)?")
+    entries = []
+    for i, line in enumerate(lines):
+        title = line.strip()
+        if not title.startswith("第") or len(title) > 80 or CATALOG_TRAP_RE.search(title):
+            continue
+        match = pattern.fullmatch(title)
+        if match:
+            entries.append((i, parse_cn_number(match[1]), match[2], match[3]))
+    confirmed: set[int] = set()
+    for _, group in groupby(entries, key=lambda entry: entry[1:3]):
+        series = list(group)
+        if len(series) < 2 or any(not part[3] for part in series):
+            continue
+        order = "".join(part[3] for part in series)
+        if order not in ("上下", "上中下") and not "一二三四五六七八九十".startswith(order):
+            continue
+        if all(b[0] > a[0] + 1 for a, b in zip(series, series[1:])):
+            confirmed.update(part[0] for part in series)
+    # A single unnumbered part can sit between two verified multipart chapters.
+    for previous, item, following in zip(entries, entries[1:], entries[2:]):
+        i, number, _, suffix = item
+        if (not suffix and number and previous[0] in confirmed and following[0] in confirmed
+                and previous[1] == number - 1 and following[1] == number + 1):
+            confirmed.add(i)
+    return confirmed
+
+
 def parse(text: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     lines = text.splitlines(keepends=True)
+    structured = _divided_headings(lines) if "------" in text or "======" in text else set()
+    if "（上）" in text or "（一）" in text:
+        structured.update(_multipart_headings(lines))
     matches: list[dict[str, Any]] = []
     offset = 0
     for line_no, line in enumerate(lines, 1):
-        matched = match_chapter(line)
+        matched = match_chapter(line, structured=line_no - 1 in structured)
         if matched:
             matched["line"] = line_no
             matched["start_offset"] = offset

@@ -54,8 +54,8 @@ class PreciseRollbackF3Tests(unittest.TestCase):
         *,
         true_chapters: bool = True,
     ) -> tuple[Path, str, list[dict[str, object]], str]:
-        shared = "站外提示：https://reader.example.com/shared"
-        unique = "下载提示：https://reader.example.com/unique"
+        shared = "站外提示：请访问 https://reader.example.com/shared 获取更新。"
+        unique = "下载提示：请访问 https://reader.example.com/unique 获取文件。"
         source_text = (
             "第一章 起点\n"
             "正文甲。\n"

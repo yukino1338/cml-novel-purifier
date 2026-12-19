@@ -155,7 +155,7 @@ class ReviewSecurityF6Tests(unittest.TestCase):
             "测试结果",
         )
         self.assertNotIn(hidden, page)
-        self.assertIn("网页仅展示有界摘录", page)
+        self.assertIn("处的有界摘录", page)
 
     def test_posix_and_powershell_commands_preserve_hostile_arguments(self) -> None:
         workspace = Path("C:/books/含'引号 ` $() ;\n换行.txt.cleanwork")

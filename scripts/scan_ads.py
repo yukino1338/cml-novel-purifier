@@ -5,19 +5,26 @@ import bisect
 import hashlib
 import json
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from functools import lru_cache
 from pathlib import Path
 from time import perf_counter
 from typing import Any
 
 from ad_rules import (
+    AUTHOR_NOTE_RE,
     BARE_COPY_MARKER_RE,
+    CHANNEL_FOLLOW_RE,
+    GENERIC_DOMAIN_RE,
+    NAMED_SEARCH_RE,
+    REPLY_TO_READ_RE,
     SOURCE_MARKER_RE,
+    fold_target_words,
     normalize_match_text,
     signal_keys,
     site_alias_re,
     site_entities_from_normalized,
+    supported_promotion_pair,
 )
 from common import (
     WorkspaceTransaction,
@@ -35,13 +42,15 @@ from scan_identity import (
     attach_candidate_fingerprints,
     build_scan_identity,
     load_bound_structure,
+    load_validated_pages,
+    canonical_json_sha256,
 )
 
 
 KNOWN_SITE_FINGERPRINT_RE = site_alias_re(short_only=True)
 
 STRONG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("url", re.compile(r"https?://|www\.|[A-Za-z0-9_-]+\.(?:com|net|cn|org|cc|top|xyz|vip)\b", re.I)),
+    ("url", re.compile(rf"https?://|www\.|{GENERIC_DOMAIN_RE.pattern}", re.I)),
     ("email", re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}", re.I)),
     ("contact", re.compile(r"(?:QQ|QQ群|微信|VX|vx|wx|公众号|书友群)[:：]?[A-Za-z0-9_\-]{4,}", re.I)),
     ("download", re.compile(r"(?:txt下载|全本下载|电子书下载|免费下载|下载地址|本书下载)", re.I)),
@@ -53,12 +62,12 @@ STRONG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
             re.I,
         ),
     ),
-    ("reader_site", re.compile(r"(?:最新章节|更新最快|无弹窗|在线阅读|阅读网站|起点中文网首发)", re.I)),
+    ("reader_site", re.compile(r"(?:最新章节|更新最快|无弹窗|在线阅读|阅读网站|起点中文网首发|无错章节将持续在更新)", re.I)),
 )
 STRONG_SIGNAL_NAMES = signal_keys("strong")
 
 WEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("author_note", re.compile(r"(?:作者的话|PS[:：]?|求收藏|求推荐|求月票|打赏)", re.I)),
+    ("author_note", AUTHOR_NOTE_RE),
     ("copy_marker", SOURCE_MARKER_RE),
 )
 SHORT_EXTERNAL_SIGNAL_NAMES = signal_keys("short")
@@ -68,7 +77,7 @@ MAX_ANCHORS_PER_CANDIDATE = 10_000
 MAX_BOUNDARY_RADIUS = 1_000_000
 
 def fold_for_matching(value: str) -> str:
-    return normalize_match_text(value)
+    return fold_target_words(normalize_match_text(value))
 
 
 def _bounded_integer(name: str, value: object, minimum: int, maximum: int) -> int:
@@ -129,6 +138,13 @@ def signal_names_from_folded(folded: str) -> list[str]:
     entities = site_entities_from_normalized(folded)
     if "reader_site" not in names and any(not entity.startswith("domain:") for entity in entities):
         names.append("reader_site")
+    if "contact" not in names and (
+        ("公众号" in folded and CHANNEL_FOLLOW_RE.search(folded))
+        or (folded.startswith(("回复", "发送", "请回复", "请发送")) and REPLY_TO_READ_RE.fullmatch(folded))
+    ):
+        names.append("contact")
+    if "watermark" not in names and "搜" in folded and NAMED_SEARCH_RE.search(folded):
+        names.append("watermark")
     return names
 
 
@@ -150,6 +166,7 @@ def short_external_analysis(text: str) -> tuple[bool, str, list[str]]:
     matched = bool(
         SHORT_EXTERNAL_SIGNAL_NAMES.intersection(names)
         or KNOWN_SITE_FINGERPRINT_RE.search(folded)
+        or ("contact" in names and (CHANNEL_FOLLOW_RE.search(folded) or REPLY_TO_READ_RE.fullmatch(folded)))
     )
     return matched, folded, names
 
@@ -250,12 +267,14 @@ def split_blocks(
     min_chars: int,
     chapters: list[dict[str, Any]] | None = None,
     metrics: dict[str, int] | None = None,
+    discovery_literals: tuple[str, ...] = (),
 ) -> list[dict[str, Any]]:
     blocks: list[dict[str, Any]] = []
     nonempty_lines: set[int] = set()
     short_external_count = 0
     long_external_count = 0
     suppressed_copy_marker_count = 0
+    discovery_re = re.compile("|".join(re.escape(value) for value in discovery_literals)) if discovery_literals else None
     offset = 0
     for line_no, line in enumerate(text.splitlines(keepends=True), 1):
         raw = line.rstrip("\n")
@@ -266,6 +285,11 @@ def split_blocks(
         start = offset + leading
         end = start + len(stripped)
         regular_candidate = is_candidate_block(stripped, min_chars)
+        discovered = bool(
+            (discovery_re and discovery_re.search(stripped) and match_chapter(stripped) is None)
+            or (4 <= len(stripped) <= 9 and stripped.endswith(("中文网", "小说网", "文学网"))
+                and stripped.isalpha() and not stripped.isascii() and match_chapter(stripped) is None)
+        )
         short_external = False
         long_external = False
         folded = ""
@@ -279,7 +303,7 @@ def split_blocks(
                     STRONG_SIGNAL_NAMES.intersection(signals)
                     or KNOWN_SITE_FINGERPRINT_RE.search(folded)
                 )
-        if regular_candidate or short_external or long_external:
+        if regular_candidate or short_external or long_external or discovered:
             if regular_candidate:
                 folded = fold_for_matching(stripped)
                 signals = signal_names_from_folded(folded)
@@ -299,9 +323,14 @@ def split_blocks(
             }
             if long_external:
                 block["mutation_guard"] = "long_line_mixed_content"
+            if discovered:
+                block["signals"].append("book_discovery")
+                if len(stripped) > 500:
+                    block["mutation_guard"] = "long_line_mixed_content"
             blocks.append(block)
         offset += len(line)
     neighbor_pair_count = annotate_neighbor_spans(blocks, nonempty_lines, chapters or [])
+    blocks = combine_promotion_units(blocks, text, chapters or [])
     if metrics is not None:
         metrics.update(
             {
@@ -312,6 +341,36 @@ def split_blocks(
             }
         )
     return blocks
+
+
+def combine_promotion_units(
+    blocks: list[dict[str, Any]], text: str, chapters: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    combined = []
+    skip = False
+    for index, first in enumerate(blocks):
+        if skip:
+            skip = False
+            continue
+        second = blocks[index + 1] if index + 1 < len(blocks) else None
+        if (
+            second is None or "公众号" not in first["normalized"]
+            or second["line"] - first["line"] not in {1, 2}
+            or not same_chapter(chapters, first["start"], second["start"])
+            or not re.fullmatch(r"[ \t]*\n(?:[ \t]*\n)?[ \t]*", text[first["end"]:second["start"]])
+            or not supported_promotion_pair(first["text"], second["text"])
+        ):
+            combined.append(first)
+            continue
+        unit = first["start"]
+        combined.append({
+            **first, "end": second["end"], "text": text[unit:second["end"]],
+            "normalized": first["normalized"] + "\n" + second["normalized"],
+            "signals": sorted(set(first["signals"]) | set(second["signals"])),
+            "unit_parts": [{**line, "promotion_unit": unit} for line in (first, second)],
+        })
+        skip = True
+    return combined
 
 
 def load_chapters(input_path: Path, structure_path: Path) -> list[dict[str, Any]]:
@@ -358,6 +417,12 @@ def anchor_for(text: str, block: dict[str, Any], chapters: list[dict[str, Any]])
         "suffix": text[end : min(len(text), end + 10)],
         "line": block["line"],
     }
+    if block.get("story_context_conflict") or (
+        block.get("signals") and ad_decision_policy.story_context_conflict(text, start, end)
+    ):
+        anchor["story_context_conflict"] = True
+    if "promotion_unit" in block:
+        anchor["promotion_unit"] = block["promotion_unit"]
     if chapter:
         if chapter.get("kind") != "chapter":
             anchor["locator"] = {
@@ -385,7 +450,8 @@ def candidate_from_blocks(
     risk_hint: str,
     max_anchors: int,
 ) -> dict[str, Any]:
-    selected_blocks = blocks[:max_anchors]
+    positions = [part for block in blocks for part in block.get("unit_parts", [block])]
+    selected_blocks = positions[:max_anchors]
     anchors = [anchor_for(text, block, chapters) for block in selected_blocks]
     contexts = [
         context_for(text, int(block["start"]), int(block["end"]), 120)
@@ -417,8 +483,8 @@ def candidate_from_blocks(
         "signals": signals,
         "signal_strength": signal_strength,
         "quota_bucket": quota_bucket,
-        "occurrence_count": len(blocks),
-        "anchors_truncated": len(blocks) > max_anchors,
+        "occurrence_count": len(positions),
+        "anchors_truncated": len(positions) > max_anchors,
         "anchors": anchors,
         "contexts": contexts,
         "suggested_decision": {
@@ -457,22 +523,25 @@ def char_ngrams(value: str, n: int = 3) -> set[str]:
 
 
 @lru_cache(maxsize=50_000)
-def feature_bits(feature: str) -> tuple[int, ...]:
+def packed_feature_bits(feature: str, width: int) -> int:
     digest = int.from_bytes(hashlib.blake2b(feature.encode("utf-8"), digest_size=8).digest(), "big")
-    return tuple(bit for bit in range(64) if digest & (1 << bit))
+    return sum(1 << (bit * width) for bit in range(64) if digest & (1 << bit))
 
 
 def simhash(features: set[str]) -> int:
     if not features:
         return 0
-    weights = [-len(features)] * 64
-    for feature in features:
-        for bit in feature_bits(feature):
-            weights[bit] += 2
+    # Each lane holds the number of votes for one bit. Its width prevents a
+    # carry into the next lane, so this is the same majority vote in one sum.
+    width = max(9, len(features).bit_length())
+    mask = (1 << width) - 1
+    votes = sum(packed_feature_bits(feature, width) for feature in features)
+    majority = len(features) // 2
     result = 0
-    for bit, weight in enumerate(weights):
-        if weight > 0:
+    for bit in range(64):
+        if (votes & mask) > majority:
             result |= 1 << bit
+        votes >>= width
     return result
 
 
@@ -483,7 +552,8 @@ def hamming(a: int, b: int) -> int:
 def jaccard(a: set[str], b: set[str]) -> float:
     if not a or not b:
         return 0.0
-    return len(a & b) / len(a | b)
+    overlap = len(a & b)
+    return overlap / (len(a) + len(b) - overlap)
 
 
 class DSU:
@@ -578,13 +648,15 @@ def l2_near(
             buckets[(band, (value >> (band * 16)) & 0xFFFF)].append(index)
 
     dsu = DSU(len(selected))
-    checked: set[tuple[int, int]] = set()
+    checked: set[int] = set()
+    block_count = len(selected)
     for bucket in buckets.values():
         if len(bucket) < 2 or len(bucket) > 200:
             continue
         for i_pos, left in enumerate(bucket):
             for right in bucket[i_pos + 1 :]:
-                pair = (left, right) if left < right else (right, left)
+                # Bucket indices are appended in ascending order.
+                pair = left * block_count + right
                 if pair in checked:
                     continue
                 checked.add(pair)
@@ -697,34 +769,62 @@ def build_candidate_pool(
     max_anchors: int = 120,
     near_scan_scope: str = "boundary",
     near_boundary_chars: int = 320,
+    occurrence_partitions: dict[str, str] | None = None,
+    discovery_literals: tuple[str, ...] = (),
 ) -> tuple[list[dict[str, Any]], int, dict[str, Any]]:
     chapters = chapters or []
     timings: dict[str, float] = {}
     signal_metrics: dict[str, int] = {}
     stage_start = perf_counter()
-    blocks = split_blocks(text, min_chars, chapters, signal_metrics)
+    blocks = split_blocks(text, min_chars, chapters, signal_metrics, discovery_literals)
     timings["split_blocks"] = round(perf_counter() - stage_start, 4)
     candidates: list[dict[str, Any]] = []
     covered: set[int] = set()
     counter = [0]
 
+    def add(group: list[dict[str, Any]], layer: str, detector: str,
+            reason: str, priority: str, risk: str) -> None:
+        if len(group) == 1:
+            candidates.append(candidate_from_blocks(
+                next_id(counter), layer, detector, reason, group, text, chapters,
+                priority, risk, max_anchors,
+            ))
+            return
+        subsets: dict[tuple[object, ...], list[dict[str, Any]]] = defaultdict(list)
+        evidence_by_text: dict[str, tuple[bool, bool]] = {}
+        for block in group:
+            start, end = block["start"], block["end"]
+            shape: tuple[object, ...] = ()
+            if block.get("signals"):
+                citation = ad_decision_policy.story_context_conflict(text, start, end)
+                if citation:
+                    block["story_context_conflict"] = True
+                value = block["text"]
+                if value not in evidence_by_text:
+                    evidence_by_text[value] = ad_decision_policy.external_evidence(value)
+                shape = (citation, *evidence_by_text[value], block.get("mutation_guard"), bool(block.get("unit_parts")))
+            label = (occurrence_partitions or {}).get(str(start))
+            subsets[(label, *shape)].append(block)
+        parent_id = (
+            canonical_json_sha256([block["start"] for block in group])
+            if len(subsets) > 1 else None
+        )
+        for selected in subsets.values():
+            candidate = candidate_from_blocks(
+                next_id(counter), layer, detector, reason, selected, text, chapters,
+                priority, risk, max_anchors,
+            )
+            if parent_id is not None:
+                candidate["split_parent_sha256"] = parent_id
+            candidates.append(candidate)
+
     stage_start = perf_counter()
     for group in l1_exact(blocks):
         risk = "low" if any(has_strong_signal(block["text"]) for block in group) else "medium"
         priority = "high" if risk == "low" else "medium"
-        candidates.append(
-            candidate_from_blocks(
-                next_id(counter),
-                "L1",
-                "exact-repeat",
-                "same standalone line or paragraph appears at least 3 times",
-                group,
-                text,
-                chapters,
-                priority,
-                risk,
-                max_anchors,
-            )
+        add(
+            group, "L1", "exact-repeat", "same standalone line or paragraph appears at least 3 times",
+            priority, risk,
         )
         covered.update(int(block["start"]) for block in group)
 
@@ -739,19 +839,9 @@ def build_candidate_pool(
     )
     for group in l2_groups:
         risk = "low" if any(has_strong_signal(block["text"]) for block in group) else "medium"
-        candidates.append(
-            candidate_from_blocks(
-                next_id(counter),
-                "L2",
-                "near-repeat",
-                "similar paragraphs clustered by SimHash/Jaccard",
-                group,
-                text,
-                chapters,
-                "high" if risk == "low" else "medium",
-                risk,
-                max_anchors,
-            )
+        add(
+            group, "L2", "near-repeat", "similar paragraphs clustered by SimHash/Jaccard",
+            "high" if risk == "low" else "medium", risk,
         )
         covered.update(int(block["start"]) for block in group)
 
@@ -759,38 +849,18 @@ def build_candidate_pool(
     stage_start = perf_counter()
     for group in l3_patterns(blocks, covered):
         risk = "low" if any(has_strong_signal(block["text"]) for block in group) else "medium"
-        candidates.append(
-            candidate_from_blocks(
-                next_id(counter),
-                "L3",
-                "pattern-hit",
-                "line contains ad/source/contact/download pattern",
-                group,
-                text,
-                chapters,
-                "high" if risk == "low" else "medium",
-                risk,
-                max_anchors,
-            )
+        add(
+            group, "L3", "pattern-hit", "line contains ad/source/contact/download pattern",
+            "high" if risk == "low" else "medium", risk,
         )
         covered.update(int(block["start"]) for block in group)
 
     timings["l3_patterns"] = round(perf_counter() - stage_start, 4)
     stage_start = perf_counter()
     for group in l4_structural(blocks, chapters, covered):
-        candidates.append(
-            candidate_from_blocks(
-                next_id(counter),
-                "L4",
-                "boundary-signal",
-                "short signaled paragraph near chapter boundary",
-                group,
-                text,
-                chapters,
-                "low",
-                "medium",
-                max_anchors,
-            )
+        add(
+            group, "L4", "boundary-signal", "short signaled paragraph near chapter boundary",
+            "low", "medium",
         )
         covered.update(int(block["start"]) for block in group)
 
@@ -810,6 +880,8 @@ def scan_candidates(
     max_anchors: int = 120,
     near_scan_scope: str = "boundary",
     near_boundary_chars: int = 320,
+    occurrence_partitions: dict[str, str] | None = None,
+    discovery_literals: tuple[str, ...] = (),
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     validate_scan_parameters(
         min_chars,
@@ -827,6 +899,8 @@ def scan_candidates(
         max_anchors,
         near_scan_scope,
         near_boundary_chars,
+        occurrence_partitions,
+        discovery_literals,
     )
     order_start = perf_counter()
     ordered_candidates = compose_candidate_order(candidate_pool)
@@ -840,6 +914,7 @@ def scan_candidates(
         "candidate_count": len(first_page),
         "first_page_count": len(first_page),
         "total_candidate_count": len(ordered_candidates),
+        "max_occurrence_count": max((item["occurrence_count"] for item in ordered_candidates), default=0),
         "page_size": max_candidates,
         "page_count": page_count(len(ordered_candidates), max_candidates),
         "max_candidates_reached": len(ordered_candidates) > max_candidates,
@@ -861,6 +936,8 @@ def scan_candidates(
 def attach_edit_plan_blueprints(candidates: list[dict[str, Any]]) -> None:
     """Attach conservative executable plans before candidate fingerprints exist."""
     for candidate in candidates:
+        if any("promotion_unit" in anchor for anchor in candidate["anchors"]):
+            continue
         plan = ad_decision_policy.build_edit_plan(candidate)
         if plan is None:
             continue
@@ -953,6 +1030,8 @@ def run(
     max_anchors: int,
     near_scan_scope: str = "boundary",
     near_boundary_chars: int = 320,
+    *,
+    discovery_literals: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     validate_scan_parameters(
         min_chars,
@@ -971,6 +1050,7 @@ def run(
             max_anchors,
             near_scan_scope,
             near_boundary_chars,
+            discovery_literals=discovery_literals,
         )
 
 
@@ -983,6 +1063,8 @@ def _run_locked(
     max_anchors: int,
     near_scan_scope: str = "boundary",
     near_boundary_chars: int = 320,
+    occurrence_partitions: dict[str, str] | None = None,
+    discovery_literals: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     validate_scan_parameters(
         min_chars,
@@ -991,6 +1073,11 @@ def _run_locked(
         near_scan_scope,
         near_boundary_chars,
     )
+    if len(discovery_literals) > 32 or any(
+        not isinstance(value, str) or not 3 <= len(value) <= 160 or "\n" in value or "\r" in value
+        for value in discovery_literals
+    ):
+        raise ValueError("invalid book-local discovery literals")
     run_start = perf_counter()
     pages_dir_value = "candidates/ads_pages"
     report_value = "report/ads_scan_report.json"
@@ -1011,6 +1098,20 @@ def _run_locked(
     read_start = perf_counter()
     text = read_utf8(input_path)
     chapters = load_chapters(input_path, chapters_path)
+    if occurrence_partitions is None and initial_writes["report"].is_file():
+        try:
+            previous = json.loads(read_utf8(initial_writes["report"]))
+        except (UnicodeError, ValueError):
+            previous = {}
+        if isinstance(previous, dict) and isinstance(previous.get("scan_config"), dict):
+            config = previous["scan_config"]
+            saved = config.get("occurrence_partitions")
+            if (
+                isinstance(saved, dict) and all(isinstance(label, str) for label in saved.values())
+                and previous.get("config_sha256") == canonical_json_sha256(config)
+                and previous.get("input_sha256") == sha256_file(input_path)
+            ):
+                occurrence_partitions = saved
     read_seconds = perf_counter() - read_start
     candidates, summary = scan_candidates(
         text,
@@ -1020,6 +1121,8 @@ def _run_locked(
         max_anchors,
         near_scan_scope,
         near_boundary_chars,
+        occurrence_partitions,
+        tuple(discovery_literals),
     )
     attach_candidate_fingerprints(candidates)
     attach_anchor_ids(candidates)
@@ -1031,6 +1134,10 @@ def _run_locked(
         "near_scan_scope": near_scan_scope,
         "near_boundary_chars": near_boundary_chars,
     }
+    if occurrence_partitions:
+        scan_config["occurrence_partitions"] = occurrence_partitions
+    if discovery_literals:
+        scan_config["discovery_literals"] = list(discovery_literals)
     scan_identity = build_scan_identity(
         "ads",
         input_path,
@@ -1111,6 +1218,48 @@ def _run_locked(
             }
         )
     return report
+
+
+def split_occurrences(
+    workspace: Path, scan_id: str, candidate_id: str, groups: list[list[str]],
+) -> dict[str, Any]:
+    """Subdivide exactly the displayed occurrences of a current candidate."""
+    with workspace_transaction_lock(workspace):
+        workspace, reads, _ = resolve_workspace_paths(
+            workspace, reads={"report": "report/ads_scan_report.json"},
+        )
+        report = json.loads(read_utf8(reads["report"]))
+        if report["scan_id"] != scan_id:
+            raise ValueError("stale occurrence split request")
+        candidates = load_validated_pages(workspace, report)
+        candidate = next((item for item in candidates if item["candidate_id"] == candidate_id), None)
+        if candidate is None:
+            raise ValueError("unknown occurrence split candidate")
+        anchors = candidate["anchors"]
+        if candidate["anchors_truncated"] or len(anchors) != candidate["occurrence_count"]:
+            raise ValueError("occurrence split requires a complete rescan")
+        expected = {str(number): row["offset"] for number, row in enumerate(anchors, 1)}
+        if (
+            not isinstance(groups, list) or not 2 <= len(groups) <= len(expected)
+            or any(not isinstance(group, list) or not group or len(group) > len(expected) for group in groups)
+            or any(not isinstance(member, str) or len(member) > 8 for group in groups for member in group)
+            or Counter(member for group in groups for member in group) != Counter(expected.keys())
+        ):
+            raise ValueError("invalid_occurrence_partition")
+        config = dict(report["scan_config"])
+        partitions = dict(config.pop("occurrence_partitions", {}))
+        unit_labels: dict[int, str] = {}
+        for group in groups:
+            offsets = sorted(expected[member] for member in group)
+            label = canonical_json_sha256([candidate["candidate_fingerprint"], offsets])
+            for member in group:
+                unit = anchors[int(member) - 1].get("promotion_unit")
+                if unit is not None and unit_labels.setdefault(unit, label) != label:
+                    raise ValueError("multiline promotion unit cannot be split between decisions")
+            partitions.update((str(offset), label) for offset in offsets)
+        return _run_locked(
+            workspace, report["input"], report["output"], occurrence_partitions=partitions, **config,
+        )
 
 
 def main() -> None:

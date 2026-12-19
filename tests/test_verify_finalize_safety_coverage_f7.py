@@ -28,7 +28,7 @@ from tests.support_formal_ads import formalize_ads  # noqa: E402
 SCAN_ID = "a" * 64
 
 
-def candidate(candidate_id: str = "AD-0001", original: str = "广告") -> dict:
+def candidate(candidate_id: str = "AD-0001", original: str = "请访问 https://reader.example.org 获取更新。") -> dict:
     record = {
         "candidate_id": candidate_id,
         "risk_hint": "low",
@@ -78,10 +78,10 @@ def rule_drafts(items: list[dict]) -> list[dict]:
     ]
 
 
-def make_applied_workspace(root: Path, *, text: str | None = None, target: str = "广告甲") -> Path:
+def make_applied_workspace(root: Path, *, text: str | None = None, target: str = "请访问 reader.example.org 获取更新。") -> Path:
     source = root / "coverage-sample.txt"
     source.write_text(
-        text or ("第一章 起点\n广告甲\n" + "正文甲。" * 20 + "\n"),
+        text or ("第一章 起点\n请访问 reader.example.org 获取更新。\n" + "正文甲。" * 180 + "\n"),
         encoding="utf-8",
     )
     workspace = preprocess.run(source)
@@ -198,7 +198,7 @@ class FinalizeSafetyCoverageF7Tests(unittest.TestCase):
         empty["occurrence_count"] = 0
         scan_identity.attach_candidate_fingerprints([empty])
         scan_identity.attach_anchor_ids([empty])
-        with self.assertRaisesRegex(ValueError, "no executable anchors"):
+        with self.assertRaisesRegex(ValueError, "zero_anchor"):
             finalize.compile_formal_decisions(
                 [empty],
                 [review(empty, "delete")],
@@ -586,10 +586,14 @@ class VerifySafetyCoverageF7Tests(unittest.TestCase):
 
     def test_large_real_deletion_emits_both_risk_warnings(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            target = "广告" * 301
+            # Keep the whole 505-character operation inside the promotion. An
+            # unrelated clause after the full stop is protected separately.
+            template = "请访问 https://reader.example.org/{} 获取后续内容。"
+            target = template.format("a" * (505 - len(template.format(""))))
+            self.assertEqual(len(target), 505)
             workspace = make_applied_workspace(
                 Path(directory),
-                text="第一章 起点\n" + target + "正文" * 200 + "\n",
+                text="第一章 起点\n" + target + "\n" + "正文" * 200 + "\n",
                 target=target,
             )
             report = verify.run(

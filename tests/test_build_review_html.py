@@ -101,7 +101,7 @@ class ReviewPageF5Tests(unittest.TestCase):
         self.assertTrue(family["family_label"])
         self.assertEqual(family["promoted_from"], ["AD-0000"])
 
-    def test_only_formal_uncertainty_or_current_evidence_enters_exception_review(self) -> None:
+    def test_only_formal_uncertainty_assigned_to_the_reader_enters_exception_review(self) -> None:
         candidate = self.candidate()
         draft_only = review.review_candidate(
             Path("C:/books/example.cleanwork"),
@@ -131,6 +131,10 @@ class ReviewPageF5Tests(unittest.TestCase):
         formal_summary = review.annotate_review_items(modules, {}, [])
 
         self.assertEqual(formal_summary["formal_uncertain"], 1)
+        self.assertEqual(formal_summary["review_candidate_count"], 0)
+        self.assertEqual(formal["owner"], "agent")
+        formal["review_owner"] = "user"
+        formal_summary = review.annotate_review_items(modules, {}, [])
         self.assertEqual(formal_summary["review_candidate_count"], 1)
         self.assertTrue(formal["needs_review"])
 

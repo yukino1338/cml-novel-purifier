@@ -16,6 +16,8 @@ from typing import Any, Iterable, Mapping, Sequence
 
 PREREGISTRATION_SCHEMA = "cml.forward-preregistration.v1"
 RESULTS_SCHEMA = "cml.forward-inference-evidence.v1"
+PREREGISTRATION_V2 = "cml.forward-preregistration.v2"
+RESULTS_V2 = "cml.forward-inference-evidence.v2"
 CONTRACT_SCHEMA = "cml.framed-path-contract.v1"
 PACKAGE_SOURCES_SCHEMA = "cml.forward-package-sources.v1"
 PACKAGE_MANIFEST_SCHEMA = "cml.forward-package-manifest.v1"
@@ -246,7 +248,7 @@ def validate_preregistration(value: Mapping[str, Any]) -> dict[str, Any]:
         },
         "preregistration",
     )
-    if value["schema"] != PREREGISTRATION_SCHEMA:
+    if value["schema"] not in {PREREGISTRATION_SCHEMA, PREREGISTRATION_V2}:
         raise EvidenceContractError("unsupported preregistration schema")
     _non_empty_string(value["study_id"], "study_id")
     if value["state"] != "registered-awaiting-fresh-agent":
@@ -497,10 +499,21 @@ def validate_preregistration(value: Mapping[str, Any]) -> dict[str, Any]:
 def capture_bindings(root: Path, preregistration: Mapping[str, Any]) -> dict[str, Any]:
     validated = validate_preregistration(preregistration)
     scopes = validated["contract_scopes"]
-    return {
+    bindings = {
         name: framed_contract(root, scopes[name])
         for name in CONTRACT_NAMES
     }
+    if validated["schema"] == PREREGISTRATION_V2:
+        # Bind what the Agent package actually carries. Development files and
+        # evaluator code are bound separately by the schema contract.
+        packaged = [
+            path.relative_to(root.resolve()).as_posix()
+            for path in _agent_skill_files(root)
+            if path.relative_to(root.resolve()).parts[0] in {"scripts", "assets"}
+        ]
+        if set(packaged) != set(bindings["runtime"]["scope"]):
+            raise EvidenceContractError("v2 runtime scope must enumerate the packaged runtime exactly")
+    return bindings
 
 
 def wilson_metric(
@@ -672,6 +685,8 @@ def aggregate_results(
             slot["status"] == "host-unavailable" for slot in slots
         ),
         "pending_count": sum(slot["status"] == "pending" for slot in slots),
+        **({"conditional_excluded_count": sum(slot["status"] == "conditional-excluded" for slot in slots)}
+           if preregistration["schema"] == PREREGISTRATION_V2 else {}),
     }
 
 
@@ -691,6 +706,24 @@ SLOT_KEYS = {
     "failure_attribution",
     "counts",
 }
+
+
+def _check_success_counts(task: Mapping[str, Any], outcome: str, counts: Mapping[str, int]) -> None:
+    stratum = task["stratum"]
+    expected_stop = stratum == "encoding-block"
+    if expected_stop != (outcome == "expected-product-stop"):
+        raise EvidenceContractError(f"{task['task_id']}: outcome contradicts expected terminal")
+    if (
+        counts["candidate_reviewed"] != counts["candidate_total"]
+        or counts["honored_events"] != counts["required_events"]
+        or counts["delete_anchor_correct"] != counts["delete_anchor_selected"]
+        or counts["delete_anchor_correct"] != counts["delete_anchor_gold"]
+    ):
+        raise EvidenceContractError(f"{task['task_id']}: successful outcome has incomplete or incorrect counts")
+    if stratum in {"external-ad", "mixed-segment"} and counts["delete_anchor_gold"] == 0:
+        raise EvidenceContractError(f"{task['task_id']}: successful outcome requires deletion gold")
+    if stratum in {"narrative-negative", "formal-keep", "encoding-block"} and counts["delete_anchor_selected"]:
+        raise EvidenceContractError(f"{task['task_id']}: successful outcome includes forbidden deletions")
 
 
 def validate_results(
@@ -713,7 +746,8 @@ def validate_results(
         },
         "results",
     )
-    if value["schema"] != RESULTS_SCHEMA:
+    expected_schema = RESULTS_V2 if prereg["schema"] == PREREGISTRATION_V2 else RESULTS_SCHEMA
+    if value["schema"] != expected_schema:
         raise EvidenceContractError("unsupported inference-results schema")
     if value["study_id"] != prereg["study_id"]:
         raise EvidenceContractError("results study_id does not match preregistration")
@@ -747,12 +781,14 @@ def validate_results(
     if [slot.get("task_id") for slot in task_slots if isinstance(slot, dict)] != expected_ids:
         raise EvidenceContractError("task_slots must exactly follow preregistered task order")
     task_map = {task["task_id"]: task for task in prereg["tasks"]}
+    seen_contexts: set[str] = set()
     for index, slot in enumerate(task_slots):
         if not isinstance(slot, dict):
             raise EvidenceContractError(f"task_slots[{index}] must be an object")
         _exact_keys(slot, SLOT_KEYS, f"task_slots[{index}]")
         status = slot["status"]
-        if status not in SLOT_STATUSES:
+        v2_exclusion = status == "conditional-excluded" and prereg["schema"] == PREREGISTRATION_V2
+        if status not in SLOT_STATUSES and not v2_exclusion:
             raise EvidenceContractError(f"{slot['task_id']}.status is invalid")
         host_lane = task_map[slot["task_id"]]["host_lane"]
         if status == "pending":
@@ -762,10 +798,11 @@ def validate_results(
                         f"pending slot {slot['task_id']} must leave {field} null"
                     )
             continue
-        if status == "host-unavailable":
+        if status == "host-unavailable" or v2_exclusion:
             if host_lane != "opencode-conditional":
                 raise EvidenceContractError("required Codex slots cannot be host-unavailable")
-            if slot["host"] != "opencode" or slot["failure_attribution"] != "host-or-tooling":
+            attribution = None if v2_exclusion else "host-or-tooling"
+            if slot["host"] != "opencode" or slot["failure_attribution"] != attribution:
                 raise EvidenceContractError("host-unavailable slot attribution is invalid")
             for field in (
                 "agent_context_sha256",
@@ -794,6 +831,10 @@ def validate_results(
             "terminal_receipt_sha256",
         ):
             _sha256(slot[field], f"{slot['task_id']}.{field}")
+        context = slot["agent_context_sha256"]
+        if context in seen_contexts:
+            raise EvidenceContractError(f"{slot['task_id']}: reused Agent context")
+        seen_contexts.add(context)
         started = _rfc3339(slot["started_at"], f"{slot['task_id']}.started_at")
         completed = _rfc3339(slot["completed_at"], f"{slot['task_id']}.completed_at")
         if completed < started:
@@ -816,7 +857,8 @@ def validate_results(
         if slot["outcome"] not in SUCCESS_OUTCOMES and attribution_value is None:
             raise EvidenceContractError("failed outcomes require failure attribution")
         counts = _validate_counts(slot["counts"], f"{slot['task_id']}.counts")
-        floor = task_map[slot["task_id"]]["scale_floor"]
+        task = task_map[slot["task_id"]]
+        floor = task["scale_floor"]
         if (
             counts["candidate_total"] < floor["candidates"]
             or counts["anchor_total"] < floor["anchors"]
@@ -824,10 +866,19 @@ def validate_results(
             raise EvidenceContractError(
                 f"{slot['task_id']} did not meet its preregistered scale floor"
             )
-        if task_map[slot["task_id"]]["stratum"] == "zero-candidate" and (
+        if task["stratum"] == "zero-candidate" and (
             counts["candidate_total"] != 0 or counts["anchor_total"] != 0
         ):
             raise EvidenceContractError("zero-candidate task did not remain exactly zero")
+        if counts["required_events"] != len(task["required_operations"]):
+            raise EvidenceContractError(f"{slot['task_id']}: required event count contradicts preregistration")
+        selected = counts["delete_anchor_selected"]
+        if prereg["schema"] == PREREGISTRATION_SCHEMA:
+            selected = max(selected, counts["delete_anchor_gold"])
+        if selected > counts["anchor_total"]:
+            raise EvidenceContractError(f"{slot['task_id']}: delete counts exceed anchors")
+        if slot["outcome"] in SUCCESS_OUTCOMES:
+            _check_success_counts(task, slot["outcome"], counts)
 
     if value["state"] == "pending":
         if value["bindings"] is not None or value["aggregate"] is not None:
@@ -863,7 +914,7 @@ def validate_results(
         for task, slot in zip(prereg["tasks"], task_slots, strict=True):
             allowed = {"completed"}
             if task["host_lane"] == "opencode-conditional":
-                allowed.add("host-unavailable")
+                allowed.add("conditional-excluded" if prereg["schema"] == PREREGISTRATION_V2 else "host-unavailable")
             if slot["status"] not in allowed:
                 raise EvidenceContractError("completed study has unfinished required slots")
         if "codex" not in executed:
@@ -911,11 +962,11 @@ def assess_evidence(
             "reasons": [f"study state is {validated_results['state']}"],
         }
     return {
-        "status": "current",
-        "inference_claim_allowed": True,
+        "status": "unverified",
+        "inference_claim_allowed": False,
         "deterministic_replay_is_agent_inference": False,
         "stale_contracts": [],
-        "reasons": [],
+        "reasons": ["summary structure alone cannot authenticate frozen artifacts or host isolation"],
     }
 
 
@@ -967,6 +1018,8 @@ def _directory_payload_sha256(root: Path, *, exclude_manifest: bool = False) -> 
     root = root.resolve()
     items = []
     for path in root.rglob("*"):
+        if path.resolve() != path or path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+            raise EvidenceContractError("package must not contain links")
         if not path.is_file():
             continue
         relative = path.relative_to(root).as_posix()
@@ -1009,8 +1062,10 @@ def _agent_skill_files(root: Path) -> list[Path]:
             if path.is_file()
             and "__pycache__" not in path.parts
             and path.suffix.casefold() not in {".pyc", ".pyo"}
-            and path.name != "forward-evidence-protocol.md"
-            and path.name != "forward_evidence.py"
+            and path.name not in {
+                "forward-evidence-protocol.md", "forward_evidence.py", "benchmark_scan.py",
+                "benchmark_workflow.py", "check_coverage.py", "check_release.py", "performance.md",
+            }
         )
     return sorted(set(files), key=lambda path: path.relative_to(root).as_posix())
 
@@ -1033,12 +1088,25 @@ def validate_package_sources(
         raise EvidenceContractError(
             "package source tasks must exactly match selected preregistered order"
         )
+    prereg_tasks = {task["task_id"]: task for task in preregistration["tasks"]}
+    v2 = preregistration["schema"] == PREREGISTRATION_V2
     for index, task in enumerate(tasks):
         if not isinstance(task, dict):
             raise EvidenceContractError(f"package source task {index} is invalid")
+        registered = prereg_tasks[task["task_id"]]
+        if v2 and "unavailable_reason" in task:
+            _exact_keys(task, {"task_id", "unavailable_reason"}, "conditional source")
+            if registered["host_lane"] != "opencode-conditional":
+                raise EvidenceContractError("a required slot cannot be excluded")
+            _non_empty_string(task["unavailable_reason"], f"{task['task_id']}.unavailable_reason")
+            continue
+        required_fields = {"task_id", "prompt_file", "visible_files", "gold_files"}
+        if v2 and registered["privacy"] == "private-local-aggregate-only":
+            required_fields.add("private_authorization_file")
+            _non_empty_string(task.get("private_authorization_file"), "private_authorization_file")
         _exact_keys(
             task,
-            {"task_id", "prompt_file", "visible_files", "gold_files"},
+            required_fields,
             f"package source {task.get('task_id')}",
         )
         _non_empty_string(task["prompt_file"], f"{task['task_id']}.prompt_file")
@@ -1104,10 +1172,18 @@ def prepare_agent_packages(
         tempfile.mkdtemp(prefix=f".{output_root.name}.building-", dir=output_root.parent)
     ).resolve()
     package_entries: list[dict[str, Any]] = []
+    exclusions: list[dict[str, str]] = []
     try:
         for source_entry in sources["tasks"]:
             task_id = source_entry["task_id"]
             task = prereg_tasks[task_id]
+            if "unavailable_reason" in source_entry:
+                exclusions.append(source_entry)
+                continue
+            if "private_authorization_file" in source_entry:
+                authorization = _rooted_file(source_root, source_entry["private_authorization_file"])
+                if not authorization.is_file() or authorization.stat().st_size == 0:
+                    raise EvidenceContractError("private slot lacks frozen authorization")
             package = staging / task_id
             package.mkdir()
             for source_path in skill_files:
@@ -1179,6 +1255,9 @@ def prepare_agent_packages(
             "bindings": bindings,
             "packages": package_entries,
         }
+        if prereg["schema"] == PREREGISTRATION_V2:
+            evaluator_manifest["exclusions"] = exclusions
+            validate_evaluator_manifest(evaluator_manifest, prereg)
         (staging / "EVALUATOR_MANIFEST.json").write_text(
             json.dumps(evaluator_manifest, ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
@@ -1194,7 +1273,11 @@ def validate_evaluator_manifest(
     value: Mapping[str, Any],
     preregistration: Mapping[str, Any],
 ) -> dict[str, Any]:
-    _exact_keys(value, {"schema", "study_id", "bindings", "packages"}, "evaluator manifest")
+    fields = {"schema", "study_id", "bindings", "packages"}
+    v2 = preregistration["schema"] == PREREGISTRATION_V2
+    if v2:
+        fields.add("exclusions")
+    _exact_keys(value, fields, "evaluator manifest")
     if value["schema"] != PACKAGE_MANIFEST_SCHEMA:
         raise EvidenceContractError("unsupported evaluator manifest schema")
     if value["study_id"] != preregistration["study_id"]:
@@ -1239,6 +1322,22 @@ def validate_evaluator_manifest(
             _sha256(package[field], f"{task_id}.{field}")
     if [package["task_id"] for package in packages] != sorted(seen):
         raise EvidenceContractError("evaluator packages are not in preregistered order")
+    if v2:
+        conditional = {
+            task["task_id"] for task in preregistration["tasks"]
+            if task["host_lane"] == "opencode-conditional"
+        }
+        if not isinstance(value["exclusions"], list):
+            raise EvidenceContractError("conditional exclusions must be a list")
+        for exclusion in value["exclusions"]:
+            if not isinstance(exclusion, dict):
+                raise EvidenceContractError("conditional exclusion must be an object")
+            _exact_keys(exclusion, {"task_id", "unavailable_reason"}, "conditional exclusion")
+            task_id = exclusion["task_id"]
+            if task_id not in conditional or task_id in seen:
+                raise EvidenceContractError("conditional exclusion contradicts package bindings")
+            seen.add(task_id)
+            _non_empty_string(exclusion["unavailable_reason"], "unavailable_reason")
     return dict(value)
 
 
@@ -1323,6 +1422,8 @@ def record_completed_slot(
     current_bindings = capture_bindings(root, prereg)
     if evaluator_manifest["bindings"] != current_bindings:
         raise EvidenceContractError("package contracts are stale; do not record the slot")
+    if results["bindings"] is not None and results["bindings"] != current_bindings:
+        raise EvidenceContractError("started study contracts changed; do not replace them")
     package_map = {entry["task_id"]: entry for entry in evaluator_manifest["packages"]}
     package = package_map.get(task_id)
     if package is None:
@@ -1395,20 +1496,32 @@ def record_completed_slot(
     updated["host_coverage"] = coverage
     updated["aggregate"] = aggregate_results(prereg, updated_slots)
     validate_results(updated, prereg)
-    _atomic_write_json(results_path, updated)
-    return slot
+    raise EvidenceContractError(
+        "unverified summary cannot record inference; use the independent v2 evaluator with frozen artifacts"
+    )
 
 
 def finalize_results(
     preregistration: Mapping[str, Any],
     results_path: Path,
     conditional_unavailable_reason: str | None,
+    evaluator_manifest_path: Path | None = None,
 ) -> dict[str, Any]:
     prereg = validate_preregistration(preregistration)
     results = load_json(results_path)
     validate_results(results, prereg)
     if results["state"] == "pending":
         raise EvidenceContractError("no fresh Agent slots have been recorded")
+    v2 = prereg["schema"] == PREREGISTRATION_V2
+    exclusions: dict[str, str] = {}
+    if v2:
+        if evaluator_manifest_path is None:
+            raise EvidenceContractError("v2 finalization needs the original evaluator manifest")
+        evaluator = validate_evaluator_manifest(load_json(evaluator_manifest_path), prereg)
+        if evaluator["bindings"] != results["bindings"]:
+            raise EvidenceContractError("evaluator manifest has different frozen contracts")
+        exclusions = {row["task_id"]: row["unavailable_reason"] for row in evaluator["exclusions"]}
+        conditional_unavailable_reason = "; ".join(f"{task}: {reason}" for task, reason in exclusions.items()) or None
     task_map = {task["task_id"]: task for task in prereg["tasks"]}
     slots = [dict(slot) for slot in results["task_slots"]]
     for slot in slots:
@@ -1416,6 +1529,11 @@ def finalize_results(
             continue
         if task_map[slot["task_id"]]["host_lane"] == "codex-required":
             raise EvidenceContractError(f"required task remains pending: {slot['task_id']}")
+        if v2:
+            if slot["task_id"] not in exclusions:
+                raise EvidenceContractError(f"conditional task not scored or excluded: {slot['task_id']}")
+            slot.update(status="conditional-excluded", host="opencode")
+            continue
         if conditional_unavailable_reason is None:
             raise EvidenceContractError("pending OpenCode slots need an unavailable reason")
         slot.update(
@@ -1480,6 +1598,7 @@ def _parser() -> argparse.ArgumentParser:
     finalize.add_argument("--preregistration", type=Path, required=True)
     finalize.add_argument("--results", type=Path, required=True)
     finalize.add_argument("--conditional-unavailable-reason")
+    finalize.add_argument("--evaluator-manifest", type=Path)
     legacy = subparsers.add_parser("legacy-status")
     legacy.add_argument("--root", type=Path, default=Path.cwd())
     legacy.add_argument("--summary", type=Path, required=True)
@@ -1524,6 +1643,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             load_json(args.preregistration),
             args.results,
             args.conditional_unavailable_reason,
+            args.evaluator_manifest,
         )
     else:
         preregistration = load_json(args.preregistration)

@@ -342,7 +342,7 @@ class PreprocessEncodingF4Tests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "applied.txt"
-            ad = "ADVERTISEMENT"
+            ad = "请访问 https://reader.example.org 获取更新。"
             source.write_text(
                 ("body text " * 30) + "\n" + ad + "\n" + ("body text " * 30),
                 encoding="utf-8",
@@ -383,7 +383,7 @@ class PreprocessEncodingF4Tests(unittest.TestCase):
             self.assertEqual(after["stages"], before["stages"])
             self.assertEqual(output_path.read_bytes(), before_output)
 
-            preprocess.run(source, encoding="ascii")
+            preprocess.run(source, encoding="utf-8-sig")
             changed = json.loads(manifest_path.read_text(encoding="utf-8"))
             self.assertEqual(changed["current_head"], "versions/v1_preprocessed.txt")
             self.assertEqual(changed["stages"]["2_ads"]["status"], "pending")

@@ -864,7 +864,10 @@ def read_ads_scan_report(workspace: Path) -> dict[str, Any]:
         workspace,
         reads={"scan_report": "report/ads_scan_report.json"},
     )
-    path = reads["scan_report"]
+    return parse_ads_scan_report(reads["scan_report"])
+
+
+def parse_ads_scan_report(path: Path) -> dict[str, Any]:
     if not path.is_file():
         raise FileNotFoundError(f"ad scan report not found: {path}")
     try:
@@ -1090,6 +1093,7 @@ def _run_locked(
             "review_protocol_identity_sha256": review_protocol_identity_sha256,
         },
         previous_formal=previous_formal,
+        protected_terms=terms,
     )
     review_artifacts = ad_review_protocol.projection_artifacts(review_projection)
     review_manifest = review_projection["manifest"]

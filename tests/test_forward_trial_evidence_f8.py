@@ -10,6 +10,8 @@ import tempfile
 import unittest
 from datetime import date
 from pathlib import Path
+
+from tests.support_formal_ads import write_test_review_pages
 from typing import Any
 
 import yaml
@@ -740,10 +742,7 @@ class ForwardTrialEvidenceF8Tests(unittest.TestCase):
             "risk": "low",
             "splice_strategy": "remove_paragraph",
         }
-        write_jsonl(
-            workspace / "decisions" / "ads_agent_reviews.jsonl",
-            [probe_review],
-        )
+        write_test_review_pages(workspace, [probe_review])
         formal_path = workspace / "decisions" / "ads_decisions.jsonl"
         self.assertFalse(formal_path.exists())
         manifest_before = (workspace / "manifest.json").read_bytes()
@@ -858,8 +857,8 @@ class ForwardTrialEvidenceF8Tests(unittest.TestCase):
                 ]
                 rebound["splice_strategy"] = "exact_segment"
             replay_reviews.append(rebound)
-        write_jsonl(reviews_path, replay_reviews)
-        retained_reviews = read_jsonl(reviews_path)
+        write_test_review_pages(workspace, replay_reviews)
+        retained_reviews = replay_reviews
         formal_report = finalize_ad_decisions.run(
             workspace,
             "candidates/ads_pages",

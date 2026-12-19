@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import apply_decisions  # noqa: E402
 import build_review_html  # noqa: E402
 import common  # noqa: E402
+from tests.support_formal_ads import write_test_review_pages  # noqa: E402
 import dry_run  # noqa: E402
 import export_outputs  # noqa: E402
 import finalize_ad_decisions  # noqa: E402
@@ -47,7 +48,7 @@ class CurrentRunReportingF3Tests(unittest.TestCase):
             "meta/book_profile.json",
             True,
         )
-        common.write_jsonl(workspace / "decisions/ads_agent_reviews.jsonl", [])
+        write_test_review_pages(workspace, [])
         finalize_ad_decisions.run(
             workspace,
             "candidates/ads_pages",

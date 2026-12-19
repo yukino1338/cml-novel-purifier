@@ -30,7 +30,7 @@ class LayoutSafetyF4Tests(unittest.TestCase):
     def test_default_cleaning_path_changes_only_preprocess_and_formal_delete_spans(
         self,
     ) -> None:
-        source_text = "第一章 起点  \r\n\r\n正文甲。  \r\n广告甲\r\n正文乙。  "
+        source_text = "第一章 起点  \r\n\r\n正文甲。  \r\n请访问 reader.example.org 获取更新。\r\n正文乙。  "
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "preserve.txt"
@@ -38,7 +38,7 @@ class LayoutSafetyF4Tests(unittest.TestCase):
             workspace = preprocess.run(source)
             v1 = workspace / "versions/v1_preprocessed.txt"
             preprocessed = v1.read_text(encoding="utf-8")
-            original = "广告甲\n"
+            original = "请访问 reader.example.org 获取更新。\n"
             formalize_ads(
                 workspace,
                 [{"offset": preprocessed.index(original), "original": original}],

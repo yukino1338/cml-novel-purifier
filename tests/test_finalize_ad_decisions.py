@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+from tests.support_formal_ads import write_test_review_pages
 from unittest import mock
 
 
@@ -150,8 +152,15 @@ def prepared_workspace(
     candidates = scan_identity.load_validated_pages(workspace, scan_report)
     if not candidates:
         raise AssertionError("identity fixture must produce ad candidates")
-    common.write_jsonl(
-        workspace / "decisions/ads_agent_reviews.jsonl",
+    make_ad_decisions.run(
+        workspace,
+        "candidates/ads_pages",
+        "decisions/ads_decisions.draft.jsonl",
+        "meta/book_profile.json",
+        True,
+    )
+    write_test_review_pages(
+        workspace,
         [
             review(
                 item,
@@ -161,13 +170,6 @@ def prepared_workspace(
             )
             for item in candidates
         ],
-    )
-    make_ad_decisions.run(
-        workspace,
-        "candidates/ads_pages",
-        "decisions/ads_decisions.draft.jsonl",
-        "meta/book_profile.json",
-        True,
     )
     return workspace, candidates, scan_report
 
@@ -568,6 +570,7 @@ class FinalizeAdDecisionsTests(unittest.TestCase):
                 True,
             )
 
+            write_test_review_pages(workspace, common.load_jsonl(workspace / "decisions/ads_agent_reviews.jsonl"))
             report = finalize.run(
                 workspace,
                 "candidates/ads_pages",
@@ -625,7 +628,7 @@ class FinalizeAdDecisionsTests(unittest.TestCase):
 
     def test_complete_reviews_preserve_identity_for_every_verdict(self) -> None:
         candidates = [
-            candidate("AD-1", "广告", 0),
+            candidate("AD-1", "请访问 https://reader.example.org 获取更新。", 0),
             candidate("AD-2", "正文", 10),
             candidate("AD-3", "混合", 20),
         ]
@@ -1085,7 +1088,7 @@ class FinalizeAdDecisionsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "anonymous.txt"
-            ad = "站外广告提示"
+            ad = "请访问 https://reader.example.org 获取更新。"
             source.write_text(f"第一章 起点\n匿名正文。\n{ad}\n", encoding="utf-8")
             workspace = preprocess.run(source)
             input_path = workspace / "versions/v1_preprocessed.txt"

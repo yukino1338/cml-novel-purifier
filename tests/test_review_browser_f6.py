@@ -94,12 +94,15 @@ def anonymous_review_item() -> dict[str, Any]:
                 "original": original,
                 "after": "匿名后文",
                 "needs_review": True,
+                "owner": "user",
                 "review_reasons": ["构造的正式复核项"],
-                **(
-                    {"mutation_guard": "long_line_mixed_content"}
-                    if index == 1
-                    else {}
-                ),
+                "delete_allowed": index != 1,
+                "delete_blockers": [] if index != 1 else ["mixed_whole_block"],
+                "batch_delete_allowed": index != 1,
+                "batch_delete_blockers": [] if index != 1 else ["mixed_whole_block"],
+                "segment_delete_allowed": False,
+                "segment_delete_blockers": [],
+                "segment_support_message": "",
             }
         )
         if index == 2:
@@ -154,6 +157,11 @@ def anonymous_review_item() -> dict[str, Any]:
                         },
                     ],
                     "segment_previews_truncated": False,
+                    "proof_runs": [
+                        {"kind": "kept", "text": "剧情正文一"},
+                        {"kind": "proposed_delete", "text": "访问 example.one"},
+                    ],
+                    "proof_after": "剧情正文一",
                 }
             )
     item["modules"]["ads"]["candidate_count"] = len(candidates)
@@ -302,6 +310,7 @@ class ReviewBrowserF6Tests(unittest.TestCase):
             context.close()
             raise ValueError(f"unsupported clipboard mode: {clipboard_mode}")
         page = context.new_page()
+        page.set_default_timeout(6000)
         errors: list[str] = []
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.goto((path or self.page_path).as_uri(), wait_until="load")
@@ -354,13 +363,17 @@ class ReviewBrowserF6Tests(unittest.TestCase):
                 finally:
                     context.close()
 
-    def test_awaiting_agent_initial_view_exposes_first_candidate_without_click(self) -> None:
+    def test_awaiting_agent_can_inspect_records_without_user_mutation_controls(self) -> None:
         context, page, errors = self.open_page(768, 900)
         try:
-            self.assertIn("需要复核", page.locator(".workspace-hero").inner_text())
-            self.assertTrue(page.locator(".review-current").is_visible())
-            self.assertTrue(page.locator(".review-original").is_visible())
-            self.assertTrue(page.locator(".verdict-fieldset").is_visible())
+            self.assertIn("还需 AI 处理", page.locator(".workspace-hero").inner_text())
+            self.assertFalse(page.locator(".review-current").is_visible())
+            page.locator("[data-all-records]").click()
+            # The native details toggle renders the record in a later browser task.
+            proof = page.locator("[data-proof-before]")
+            proof.wait_for(state="visible")
+            self.assertTrue(proof.is_visible())
+            self.assertFalse(page.locator(".verdict-fieldset").count())
             self.assertGreater(page.locator(".queue-group").count(), 0)
             self.assertEqual(errors, [])
         finally:
@@ -369,7 +382,7 @@ class ReviewBrowserF6Tests(unittest.TestCase):
     def test_mobile_content_and_primary_choice_are_visible_in_document_order(self) -> None:
         for width, height in ((390, 844), (375, 812)):
             with self.subTest(width=width, height=height):
-                context, page, errors = self.open_page(width, height)
+                context, page, errors = self.open_page(width, height, path=self.interactive_page_path)
                 try:
                     geometry = page.evaluate(
                         """
@@ -424,6 +437,7 @@ class ReviewBrowserF6Tests(unittest.TestCase):
         context, page, errors = self.open_page(390, 844, path=self.interactive_page_path)
         try:
             page.evaluate("window.scrollTo(0, document.documentElement.scrollHeight)")
+            page.locator("[data-review-directory]").click()
             page.locator("[data-review-open='AD-0003']").click()
             page.wait_for_function(
                 "document.querySelector('[data-review-active-heading]').getBoundingClientRect().top >= -1"
@@ -459,6 +473,7 @@ class ReviewBrowserF6Tests(unittest.TestCase):
                     path=self.interactive_page_path,
                 )
                 try:
+                    page.locator("[data-review-directory]").click()
                     page.locator("[data-review-open='AD-0003']").click()
                     page.wait_for_function(
                         "document.querySelector('[data-review-active-heading]').getBoundingClientRect().top >= -1"
@@ -467,7 +482,7 @@ class ReviewBrowserF6Tests(unittest.TestCase):
                         """
                         () => {
                           const choices = document.querySelector(".verdict-fieldset").getBoundingClientRect();
-                          const brief = document.querySelector(".mixed-brief").getBoundingClientRect();
+                          const brief = document.querySelector(".review-original mark").getBoundingClientRect();
                           const details = document.querySelector(".mixed-panel").getBoundingClientRect();
                           return {choices, brief, details, height: innerHeight};
                         }
@@ -475,19 +490,21 @@ class ReviewBrowserF6Tests(unittest.TestCase):
                     )
                     self.assertLessEqual(geometry["brief"]["bottom"], geometry["height"])
                     self.assertLessEqual(geometry["choices"]["bottom"], geometry["height"])
-                    self.assertGreaterEqual(geometry["details"]["top"], geometry["choices"]["bottom"])
+                    self.assertGreaterEqual(geometry["details"]["top"], geometry["brief"]["bottom"])
                     self.assertEqual(errors, [])
                 finally:
                     context.close()
 
     def test_keyboard_covers_filters_paging_details_long_text_selection_and_copy(self) -> None:
         context, page, errors = self.open_page(
-            390,
-            844,
+            1440,
+            960,
             path=self.interactive_page_path,
         )
         try:
             self.assertEqual(page.evaluate("getComputedStyle(document.documentElement).scrollBehavior"), "auto")
+            page.locator(".review-filters summary").click()
+            page.locator("[data-review-scope]").select_option("all")
             module = page.locator("[data-review-module]")
             module.press("ArrowDown")
             self.assertEqual(module.input_value(), "ads")
@@ -499,7 +516,7 @@ class ReviewBrowserF6Tests(unittest.TestCase):
             search = page.locator("[data-review-search]")
             search.press_sequentially("TOKEN-00")
             page.locator("[data-review-count]").wait_for(state="visible")
-            self.assertIn("符合条件 1 / 全部 32 条", page.locator("[data-review-count]").inner_text())
+            self.assertIn("1 / 32 条记录", page.locator("[data-review-count]").inner_text())
 
             toggle = page.locator("[data-review-text-toggle]")
             toggle.focus()
@@ -507,7 +524,7 @@ class ReviewBrowserF6Tests(unittest.TestCase):
             self.assertEqual(toggle.get_attribute("aria-expanded"), "true")
             self.assertTrue(page.locator(".review-original").first.is_visible())
 
-            technical = page.locator(".technical-details")
+            technical = page.locator(".technical-evidence")
             technical.locator("summary").focus()
             page.keyboard.press("Enter")
             self.assertTrue(technical.get_attribute("open") is not None)
@@ -517,7 +534,7 @@ class ReviewBrowserF6Tests(unittest.TestCase):
             before_scroll = page.evaluate("window.scrollY")
             page.keyboard.press("Space")
             self.assertTrue(choice.is_checked())
-            self.assertEqual(page.locator("[data-review-selected]").inner_text(), "已形成 1 条复核请求")
+            self.assertEqual(page.locator("[data-review-selected]").inner_text(), "已准备 1 条请求")
             self.assertEqual(page.evaluate("document.activeElement?.dataset.reviewChoice"), "delete")
             self.assertEqual(toggle.get_attribute("aria-expanded"), "true")
             self.assertTrue(technical.get_attribute("open") is not None)
@@ -530,15 +547,17 @@ class ReviewBrowserF6Tests(unittest.TestCase):
                 self.assertTrue(radio.is_checked())
                 self.assertTrue(technical.get_attribute("open") is not None)
                 self.assertEqual(toggle.get_attribute("aria-expanded"), "true")
+            if page.locator(".review-reason-note").get_attribute("open") is None:
+                page.locator(".review-reason-note summary").click()
             page.locator("[data-review-note]").fill("已检查上下文，确认请求。")
 
             page.locator("[data-review-copy]").focus()
             page.keyboard.press("Enter")
             page.wait_for_function(
-                "document.querySelector('[data-review-copy-status]').textContent.includes('复核请求 JSON 已复制')"
+                "document.querySelector('[data-review-copy-status]').textContent.includes('已复制复核请求')"
             )
             copied = json.loads(page.evaluate("window.__copiedText"))
-            self.assertEqual(copied["schema"], "cml.review-request.v1")
+            self.assertEqual(copied["schema"], "cml.review-request.v2")
             self.assertEqual(copied["requests"][0]["candidate_id"], "AD-0001")
             self.assertNotIn("original", copied["requests"][0])
             self.assertNotIn("offset", copied["requests"][0])
@@ -546,26 +565,26 @@ class ReviewBrowserF6Tests(unittest.TestCase):
 
             page.once("dialog", lambda dialog: dialog.dismiss())
             page.locator("[data-review-clear]").click()
-            self.assertEqual(page.locator("[data-review-selected]").inner_text(), "已形成 1 条复核请求")
+            self.assertEqual(page.locator("[data-review-selected]").inner_text(), "已准备 1 条请求")
             page.once("dialog", lambda dialog: dialog.accept())
             page.locator("[data-review-clear]").focus()
             page.keyboard.press("Enter")
-            self.assertEqual(page.locator("[data-review-selected]").inner_text(), "尚未形成复核请求")
+            self.assertEqual(page.locator("[data-review-selected]").inner_text(), "尚未准备请求")
 
             search.press("Control+A")
             search.press("Backspace")
             status.press("Home")
             self.assertEqual(status.input_value(), "all")
-            self.assertIn("第 1 / 2 页", page.locator("[data-review-count]").inner_text())
+            self.assertEqual(page.locator(".pager span").inner_text(), "1 / 2")
 
             tab_to(page, "[data-review-page='next']:not(:disabled)")
             page.keyboard.press("Enter")
-            self.assertIn("第 2 / 2 页", page.locator("[data-review-count]").inner_text())
+            self.assertEqual(page.locator(".pager span").inner_text(), "2 / 2")
             self.assertEqual(page.evaluate("document.activeElement?.dataset.reviewResults !== undefined"), True)
 
             tab_to(page, "[data-review-page='prev']:not(:disabled)", max_steps=50)
             page.keyboard.press("Enter")
-            self.assertIn("第 1 / 2 页", page.locator("[data-review-count]").inner_text())
+            self.assertEqual(page.locator(".pager span").inner_text(), "1 / 2")
             self.assertEqual(page.evaluate("document.activeElement?.dataset.reviewResults !== undefined"), True)
 
             previous_focus = None
@@ -594,12 +613,15 @@ class ReviewBrowserF6Tests(unittest.TestCase):
 
     def test_wrong_segment_boundary_can_only_export_an_uncertain_request(self) -> None:
         context, page, errors = self.open_page(
-            768,
+            1440,
             900,
             path=self.interactive_page_path,
         )
         try:
+            page.locator("[data-review-open-all]").click()
+            page.locator("[data-review-open='AD-0003']").click()
             page.locator("[data-review-choice='keep']").click()
+            page.locator(".review-reason-note summary").click()
             page.locator("[data-review-reason]").select_option("segment_boundary_wrong")
             page.locator("[data-review-note]").fill("扫描器边界包含了剧情文本。")
             page.locator("[data-review-copy]").click()
@@ -611,7 +633,7 @@ class ReviewBrowserF6Tests(unittest.TestCase):
             page.locator("[data-review-choice='uncertain']").click()
             page.locator("[data-review-copy]").click()
             page.wait_for_function(
-                "document.querySelector('[data-review-copy-status]').textContent.includes('复核请求 JSON 已复制')"
+                "document.querySelector('[data-review-copy-status]').textContent.includes('已复制复核请求')"
             )
             request = json.loads(page.evaluate("window.__copiedText"))["requests"][0]
             self.assertEqual(request["verdict"], "uncertain")
@@ -623,28 +645,30 @@ class ReviewBrowserF6Tests(unittest.TestCase):
 
     def test_review_state_survives_reload_in_session_storage(self) -> None:
         context, page, errors = self.open_page(
-            390,
-            844,
+            1440,
+            960,
             path=self.interactive_page_path,
         )
         try:
+            page.locator(".review-filters summary").click()
             page.locator("[data-review-module]").select_option("ads")
             page.locator("[data-review-scope]").select_option("all")
             page.locator("[data-review-status]").select_option("all")
             page.locator("[data-review-search]").fill("")
             page.locator("[data-review-choice='keep']").click()
+            page.locator(".review-reason-note summary").click()
             page.locator("[data-review-note]").fill("恢复备注")
-            page.locator(".technical-details summary").click()
+            page.locator(".technical-evidence summary").click()
             page.locator("[data-review-check]").first.check()
             page.locator("[data-review-page='next']:not(:disabled)").click()
-            self.assertIn("第 2 / 2 页", page.locator("[data-review-count]").inner_text())
+            self.assertEqual(page.locator(".pager span").inner_text(), "2 / 2")
 
             page.reload(wait_until="load")
 
             self.assertEqual(page.locator("[data-review-module]").input_value(), "ads")
             self.assertEqual(page.locator("[data-review-scope]").input_value(), "all")
             self.assertEqual(page.locator("[data-review-status]").input_value(), "all")
-            self.assertIn("第 2 / 2 页", page.locator("[data-review-count]").inner_text())
+            self.assertEqual(page.locator(".pager span").inner_text(), "2 / 2")
             saved = page.evaluate("() => JSON.parse(document.querySelector('.exception-review').dataset.reviewState)")
             self.assertEqual(saved["page"], 2)
             self.assertEqual(saved["filters"]["module"], "ads")
@@ -657,7 +681,7 @@ class ReviewBrowserF6Tests(unittest.TestCase):
 
     def test_content_first_grouping_mixed_guard_batch_and_old_import_rejection(self) -> None:
         context, page, errors = self.open_page(
-            768,
+            1440,
             900,
             path=self.interactive_page_path,
         )
@@ -667,12 +691,11 @@ class ReviewBrowserF6Tests(unittest.TestCase):
             self.assertTrue(page.locator("[data-review-reason]").is_disabled())
             self.assertTrue(page.locator("[data-review-note]").is_disabled())
             self.assertIn("TOKEN-00", page.locator(".review-original").inner_text())
-            self.assertIn("候选 1", page.locator(".review-current").inner_text())
             self.assertGreater(page.locator(".queue-group").count(), 0)
             self.assertEqual(page.locator("details.review-family").count(), 0)
             self.assertNotIn("ADF-", page.locator(".review-current").inner_text())
-            page.locator(".technical-details summary").click()
-            self.assertIn("ADF-0001-technical", page.locator(".technical-details").inner_text())
+            page.locator(".technical-evidence summary").click()
+            self.assertIn("ADF-0001-technical", page.locator(".technical-evidence").inner_text())
 
             page.locator("[data-review-open='AD-0002']").click()
             self.assertTrue(
@@ -680,19 +703,14 @@ class ReviewBrowserF6Tests(unittest.TestCase):
                     "document.activeElement?.matches('[data-review-active-heading][tabindex=\"-1\"]') === true"
                 )
             )
-            self.assertIn("正文与广告混合", page.locator(".mixed-panel").inner_text())
             self.assertTrue(page.locator("[data-review-choice='delete']").is_disabled())
-            self.assertIn("尚未支持", page.locator(".mixed-panel").inner_text())
+            self.assertIn("没有可安全执行的删除选择", page.locator(".review-current").inner_text())
 
+            page.locator("[data-review-open-all]").click()
             page.locator("[data-review-open='AD-0003']").click()
-            previews = page.locator(".segment-preview")
-            self.assertEqual(previews.count(), 2)
-            self.assertIn("第 1 / 2 处", previews.nth(0).locator("summary").inner_text())
-            self.assertIn("第 2 / 2 处", previews.nth(1).locator("summary").inner_text())
-            previews.nth(0).locator("summary").click()
-            previews.nth(1).locator("summary").click()
-            self.assertIn("访问 example.one", previews.nth(0).inner_text())
-            self.assertIn("访问 example.two", previews.nth(1).inner_text())
+            self.assertEqual(page.locator("[data-proof-before] mark").inner_text(), "访问 example.one")
+            page.locator(".mixed-panel summary").click()
+            self.assertIn("访问 example.two", page.locator(".mixed-panel").inner_text())
             self.assertFalse(page.locator("[data-review-choice='delete']").is_disabled())
             self.assertTrue(page.locator("[data-review-reason]").is_disabled())
             self.assertTrue(page.locator("[data-review-note]").is_disabled())
@@ -701,19 +719,23 @@ class ReviewBrowserF6Tests(unittest.TestCase):
             self.assertFalse(page.locator("[data-review-note]").is_disabled())
             page.locator("[data-review-undo]").click()
 
+            page.locator(".review-filters summary").click()
             page.locator("[data-review-check='AD-0001']").check()
             page.locator("[data-review-check='AD-0002']").check()
             self.assertTrue(page.locator("[data-review-batch='delete']").is_disabled())
-            self.assertIn("无批量删除资格", page.locator("[data-review-batch-status]").inner_text())
-            page.locator("[data-review-batch='keep']").click()
+            self.assertIn("未覆盖一个可批量处理的完整组", page.locator("[data-review-batch-status]").inner_text())
+            self.assertTrue(page.locator("[data-review-batch='keep']").is_disabled())
+            page.locator("[data-review-check='AD-0002']").uncheck()
+            page.locator("[data-review-check='AD-0004']").check()
+            page.locator("[data-review-batch='uncertain']").click()
             self.assertIn("需要说明", page.locator("[data-review-batch-status]").inner_text())
-            self.assertEqual(page.locator("[data-review-selected]").inner_text(), "尚未形成复核请求")
+            self.assertEqual(page.locator("[data-review-selected]").inner_text(), "尚未准备请求")
             self.assertTrue(
                 page.evaluate("document.activeElement?.matches('[data-review-batch-note]') === true")
             )
             page.locator("[data-review-batch-note]").fill("两个候选均已核对上下文，批量保留。")
-            page.locator("[data-review-batch='keep']").click()
-            self.assertIn("已形成 2 条复核请求", page.locator("[data-review-selected]").inner_text())
+            page.locator("[data-review-batch='uncertain']").click()
+            self.assertIn("已准备 2 条请求", page.locator("[data-review-selected]").inner_text())
             page.locator("[data-review-copy]").click()
             copied = json.loads(page.evaluate("window.__copiedText"))
             self.assertEqual(len(copied["requests"]), 2)
@@ -749,13 +771,13 @@ class ReviewBrowserF6Tests(unittest.TestCase):
     def test_import_restores_scroll_without_overwriting_saved_state(self) -> None:
         context, page, errors = self.open_page(
             390,
-            844,
+            450,
             path=self.interactive_page_path,
         )
         try:
             payload = json.loads(page.locator(".review-payload").text_content())
             imported = {
-                "schema_version": 2,
+                "schema_version": 3,
                 "review_state_id": payload["review_state_id"],
                 "filters": {"module": "all", "scope": "all", "status": "all", "search": "", "scroll_y": 500},
                 "page": 1,
@@ -810,10 +832,10 @@ class ReviewBrowserF6Tests(unittest.TestCase):
         )
         try:
             payload = json.loads(page.locator(".review-payload").text_content())
-            state_key = f"cml-novel-purifier:review:v2:{payload['review_state_id']}"
+            state_key = f"cml-novel-purifier:review:v3:{payload['review_state_id']}"
             page.evaluate("([key]) => sessionStorage.setItem(key, '{bad json')", [state_key])
             page.reload(wait_until="load")
-            self.assertEqual(page.locator("[data-review-selected]").inner_text(), "尚未形成复核请求")
+            self.assertEqual(page.locator("[data-review-selected]").inner_text(), "尚未准备请求")
 
             hostile = "</textarea><img src=x onerror='globalThis.pwned=1'>"
             page.locator("[data-review-choice='uncertain']").click()
@@ -827,7 +849,7 @@ class ReviewBrowserF6Tests(unittest.TestCase):
             self.assertEqual(page.evaluate("globalThis.pwned"), None)
 
             invalid_state = {
-                "schema_version": 2,
+                "schema_version": 3,
                 "review_state_id": payload["review_state_id"],
                 "filters": {"module": "all", "scope": "all", "status": "all", "search": "", "scroll_y": 0},
                 "page": 1,
@@ -865,13 +887,12 @@ class ReviewBrowserF6Tests(unittest.TestCase):
                 )
                 try:
                     page.locator("[data-review-choice='keep']").first.click()
-                    page.locator("[data-review-note]").fill("确认保留剧情正文")
                     page.locator("[data-review-copy]").click()
                     page.wait_for_function(
-                        "document.querySelector('[data-review-copy-status]').textContent.includes('复核请求 JSON 已复制')"
+                        "document.querySelector('[data-review-copy-status]').textContent.includes('已复制复核请求')"
                     )
                     copied = json.loads(page.evaluate("window.__fallbackCopiedText"))
-                    self.assertEqual(copied["schema"], "cml.review-request.v1")
+                    self.assertEqual(copied["schema"], "cml.review-request.v2")
                     self.assertEqual(copied["requests"][0]["candidate_id"], "AD-0001")
                     self.assertEqual(errors, [])
                 finally:

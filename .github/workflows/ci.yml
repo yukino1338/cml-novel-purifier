@@ -90,6 +90,8 @@ jobs:
         run: python -m ruff check scripts tests
       - name: Run full unit, EPUB, and privacy-path suite with branch coverage
         run: python -m coverage run --branch -m unittest discover -s tests -p "test*.py"
+      - name: Combine Python process coverage
+        run: python -m coverage combine
       - name: Write coverage report
         run: python -m coverage json -o coverage.json
       - name: Enforce coverage thresholds
@@ -179,4 +181,4 @@ jobs:
       - name: Install Chromium
         run: python -m playwright install --with-deps chromium
       - name: Run browser tests
-        run: python -m unittest tests.test_review_browser_f6
+        run: python -m unittest tests.test_review_browser_f6 tests.test_review_experience_v2

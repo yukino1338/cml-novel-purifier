@@ -18,6 +18,7 @@ import ad_review_protocol  # noqa: E402
 import apply_decisions  # noqa: E402
 import build_review_html  # noqa: E402
 import common  # noqa: E402
+from tests.support_formal_ads import write_test_review_pages  # noqa: E402
 import dry_run  # noqa: E402
 import finalize_ad_decisions  # noqa: E402
 import make_ad_decisions  # noqa: E402
@@ -107,10 +108,7 @@ class MixedSegmentF10Tests(unittest.TestCase):
                         "reason": "test fixture keeps unrelated candidate",
                     }
                 )
-        common.write_jsonl(
-            workspace / "decisions/ads_agent_reviews.jsonl",
-            reviews,
-        )
+        write_test_review_pages(workspace, reviews)
         finalize_ad_decisions.run(
             workspace,
             "candidates/ads_pages",
@@ -445,10 +443,10 @@ class MixedSegmentF10Tests(unittest.TestCase):
 
     def test_mixed_review_action_labels_are_explicit(self) -> None:
         script = (ROOT / "assets/review/review.js").read_text(encoding="utf-8")
-        self.assertIn("保留整段", script)
-        self.assertIn("只删除标出的广告片段", script)
+        self.assertIn('item.segment_delete_allowed ? "仅删高亮" : "删除整段"', script)
+        self.assertIn('"keep", "delete", "uncertain"', script)
         self.assertIn("暂不判断", script)
-        self.assertNotIn("只删标出片段", script)
+        self.assertIn("子段边界不正确时必须选择暂不判断", script)
 
     def test_agent_projection_has_plan_identity_and_bounded_previews_but_no_offsets(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

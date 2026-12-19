@@ -630,18 +630,19 @@ def _validate_workspace_tree(workspace: Path) -> None:
         except OSError as exc:
             raise WorkspacePathError(f"cannot inspect workspace directory: {directory}") from exc
         for entry in entries:
-            path = Path(entry.path)
-            resolved = _resolve_path(path, "workspace path")
-            if not _is_relative_to(resolved, workspace):
-                raise WorkspacePathError(f"workspace link escapes its boundary: {path}")
             try:
                 info = entry.stat(follow_symlinks=False)
             except OSError as exc:
-                raise WorkspacePathError(f"cannot inspect workspace path: {path}") from exc
+                raise WorkspacePathError(f"cannot inspect workspace path: {entry.path}") from exc
             attributes = getattr(info, "st_file_attributes", 0)
             is_reparse = bool(attributes & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
-            if entry.is_dir(follow_symlinks=False) and not entry.is_symlink() and not is_reparse:
-                stack.append(path)
+            # Ordinary entries came directly from this canonical parent. Only
+            # links and Windows reparse points can redirect a child elsewhere.
+            if entry.is_symlink() or is_reparse:
+                if not _is_relative_to(_resolve_path(Path(entry.path), "workspace path"), workspace):
+                    raise WorkspacePathError(f"workspace link escapes its boundary: {entry.path}")
+            elif entry.is_dir(follow_symlinks=False):
+                stack.append(Path(entry.path))
 
 
 def validate_workspace(workspace: Path) -> Path:
@@ -803,6 +804,7 @@ def _validate_manifest_v2(workspace: Path, manifest: Mapping[str, Any]) -> None:
                         f"manifest stage references an untracked artifact: {stage_name}"
                     )
 
+    paths: dict[str, Path] = {}
     for relative, record in artifacts.items():
         if not isinstance(relative, str) or not relative or not isinstance(record, dict):
             raise WorkspaceIdentityError("manifest artifact entry is invalid")
@@ -813,6 +815,7 @@ def _validate_manifest_v2(workspace: Path, manifest: Mapping[str, Any]) -> None:
         path = _resolve_path(workspace / relative, "manifest artifact")
         if not _is_relative_to(path, workspace) or path == workspace:
             raise WorkspaceIdentityError("manifest artifact escapes the workspace")
+        paths[relative] = path
         if record.get("path") != relative:
             raise WorkspaceIdentityError("manifest artifact path does not match its key")
         if not _is_sha256(record.get("sha256")):
@@ -832,6 +835,9 @@ def _validate_manifest_v2(workspace: Path, manifest: Mapping[str, Any]) -> None:
             if value is not None and not _is_sha256(value):
                 raise WorkspaceIdentityError(f"manifest artifact {field} is invalid")
 
+    # One validation pass can encounter the same file as stage output, head
+    # and ancestor. Never reuse a digest across validations or transactions.
+    verified: set[str] = set()
     for stage_name, stage_data in stages.items():
         if stage_data.get("status") in INACTIVE_STAGE_STATUSES:
             continue
@@ -841,7 +847,7 @@ def _validate_manifest_v2(workspace: Path, manifest: Mapping[str, Any]) -> None:
                 raise WorkspaceIdentityError(
                     f"active stage artifact ownership does not match: {stage_name}/{relative}"
                 )
-            artifact_path = _resolve_path(workspace / relative, "active stage artifact")
+            artifact_path = paths[relative]
             if not artifact_path.is_file():
                 raise WorkspaceIdentityError(
                     f"active stage artifact is missing: {stage_name}/{relative}"
@@ -854,13 +860,14 @@ def _validate_manifest_v2(workspace: Path, manifest: Mapping[str, Any]) -> None:
                 raise WorkspaceIdentityError(
                     f"active stage artifact content does not match: {stage_name}/{relative}"
                 )
+            verified.add(relative)
 
     v0_relative = "versions/v0_original.txt"
     if v0_relative not in artifacts:
         raise WorkspaceIdentityError("manifest v2 does not track the immutable v0 snapshot")
     v0_identity = manifest.get("v0")
     v0_record = artifacts[v0_relative]
-    v0_path = _resolve_path(workspace / v0_relative, "manifest v0 artifact")
+    v0_path = paths[v0_relative]
     if (
         not isinstance(v0_identity, dict)
         or v0_identity.get("path") != v0_relative
@@ -881,6 +888,7 @@ def _validate_manifest_v2(workspace: Path, manifest: Mapping[str, Any]) -> None:
         raise WorkspaceIdentityError(
             "manifest v0 artifact content does not match the immutable snapshot identity"
         )
+    verified.add(v0_relative)
     if current_head not in artifacts:
         raise WorkspaceIdentityError("manifest current_head is not a committed artifact")
 
@@ -893,14 +901,14 @@ def _validate_manifest_v2(workspace: Path, manifest: Mapping[str, Any]) -> None:
         record = artifacts.get(cursor)
         if not isinstance(record, dict):
             raise WorkspaceIdentityError("manifest current_head lineage is incomplete")
-        lineage_path = _resolve_path(workspace / cursor, "manifest lineage artifact")
+        lineage_path = paths[cursor]
         if not lineage_path.is_file():
             raise WorkspaceIdentityError("manifest current_head lineage artifact is missing")
         if lineage_path.stat().st_size != record.get("size_bytes"):
             raise WorkspaceIdentityError(
                 "manifest current_head lineage artifact size does not match"
             )
-        if sha256_file(lineage_path) != record.get("sha256"):
+        if cursor not in verified and sha256_file(lineage_path) != record.get("sha256"):
             raise WorkspaceIdentityError(
                 "manifest current_head lineage artifact content does not match"
             )
@@ -915,14 +923,6 @@ def _validate_manifest_v2(workspace: Path, manifest: Mapping[str, Any]) -> None:
             raise WorkspaceIdentityError("manifest current_head parent lineage is inconsistent")
         cursor = parent_path
 
-    current_path = _resolve_path(workspace / current_head, "manifest current_head")
-    current_record = artifacts[current_head]
-    if not current_path.is_file():
-        raise WorkspaceIdentityError("manifest current_head artifact is missing")
-    if current_path.stat().st_size != current_record.get("size_bytes"):
-        raise WorkspaceIdentityError("manifest current_head size does not match")
-    if sha256_file(current_path) != current_record.get("sha256"):
-        raise WorkspaceIdentityError("manifest current_head content does not match")
 
 
 def _is_empty_workspace_shell(workspace: Path) -> bool:
@@ -997,8 +997,7 @@ def _validate_bound_snapshot_identity(workspace: Path) -> None:
     if canonical_source.exists() and _same_file_or_path(canonical_source, v0):
         raise WorkspaceIdentityError("source file aliases the bound v0 snapshot")
 
-    if v0_hash != sha256_file(v0):
-        raise WorkspaceIdentityError("v0 content does not match the workspace identity")
+    # The v0 ledger record is bound to v0_hash and checked against the file below.
     _validate_manifest_v2(workspace, manifest)
 
 

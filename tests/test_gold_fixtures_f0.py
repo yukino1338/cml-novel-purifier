@@ -11,7 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 TESTS_DIR = ROOT / "tests"
 FIXTURE_ROOT = TESTS_DIR / "fixtures"
-_AUXILIARY_FIXTURE_DIRECTORIES = frozenset({"forward_trials", "forward_evidence_v1"})
+_AUXILIARY_FIXTURE_DIRECTORIES = frozenset({"forward_trials", "forward_evidence_v1", "forward_evidence_v2"})
 sys.path.insert(0, str(TESTS_DIR))
 
 from fixture_factory import (  # noqa: E402

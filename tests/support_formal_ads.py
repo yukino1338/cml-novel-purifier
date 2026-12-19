@@ -13,6 +13,7 @@ SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+import ad_review_protocol  # noqa: E402
 import common  # noqa: E402
 import finalize_ad_decisions  # noqa: E402
 import make_ad_decisions  # noqa: E402
@@ -33,6 +34,29 @@ _REVIEW_KEYS = {
     "splice_strategy",
     "verdict",
 }
+
+
+def write_test_review_pages(workspace: Path, reviews: Sequence[Mapping[str, Any]]) -> None:
+    """Commit synthetic judgments through the same receipt layout used by the host."""
+    path = workspace / "candidates/ads_review_pages/manifest.json"
+    manifest = ad_review_protocol._load_json(path)
+    sha = common.sha256_file(path)
+    groups = {
+        identifier: group["review_group_id"]
+        for group in manifest["review_groups"] for identifier in group["member_candidate_ids"]
+    }
+    pages = manifest["pages"]
+    by_candidate = {identifier: entry["page_number"] for entry in pages for identifier in entry["candidate_ids"]}
+    rows = {
+        entry["page_number"]: [ad_review_protocol.page_attestation(manifest, sha, entry)] for entry in pages
+    }
+    for review in reviews:
+        identifier = review["candidate_id"]
+        rows[by_candidate.get(identifier, 1)].append({
+            **review, "record_type": "candidate_verdict", "review_group_id": groups.get(identifier),
+        })
+    for entry in pages:
+        common.write_jsonl(workspace / entry["review_file"], rows[entry["page_number"]])
 
 
 def _anchor_from_spec(
@@ -230,11 +254,6 @@ def formalize_ads(
         )
         for candidate, spec in zip(bound_candidates, specs)
     ]
-    common.write_jsonl(
-        workspace / "decisions" / "ads_agent_reviews.jsonl",
-        reviews,
-    )
-
     if drafts is None:
         make_ad_decisions.run(
             workspace,
@@ -258,6 +277,7 @@ def formalize_ads(
                 True,
             )
 
+    write_test_review_pages(workspace, reviews)
     formal_report = finalize_ad_decisions.run(
         workspace,
         "candidates/ads_pages",

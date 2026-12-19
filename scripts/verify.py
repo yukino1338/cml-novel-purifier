@@ -24,6 +24,8 @@ from common import (
 )
 from apply_decisions import validate_formal_ad_provenance
 import ad_decision_policy
+import residual_audit
+import scan_identity
 from make_ad_decisions import load_current_ad_candidates, read_ads_scan_report
 from parse_structure import parse as parse_chapters
 from normalize_layout import normalize_text
@@ -32,7 +34,7 @@ from scan_ads import scan_candidates
 
 MUTATING_VERDICTS = {"delete"}
 MUTATING_ACTIONS = {"delete"}
-VERIFY_RULE_VERSION = "9"
+VERIFY_RULE_VERSION = "11"
 PROVENANCE_IDENTITY_FIELDS = (
     "scan_rule_pack_sha256",
     "draft_rule_pack_sha256",
@@ -60,6 +62,7 @@ REQUIRED_VERIFY_CHECKS = frozenset(
         "current_run_anomalies",
         "complete_residual_scan",
         "strong_residuals",
+        "independent_strong_residuals",
         "risk_warnings",
     }
 )
@@ -244,10 +247,13 @@ def replay_operations(text: str, operations: list[dict[str, Any]]) -> tuple[str 
             break
     if issues:
         return None, issues
-    replayed = text
+    parts = []
+    cursor = len(text)
     for start, end, operation in reversed(spans):
-        replayed = replayed[:start] + str(operation["replacement"]) + replayed[end:]
-    return replayed, []
+        parts.extend((text[end:cursor], operation["replacement"]))
+        cursor = start
+    parts.append(text[:cursor])
+    return "".join(reversed(parts)), []
 
 
 def verify_segment_plan_replay(
@@ -873,6 +879,7 @@ def _run_locked(
     provenance: dict[str, Any] = {}
     provenance_issues: list[str] = []
     source_candidates: list[dict[str, Any]] = []
+    source_hints: tuple[str, ...] = ()
     try:
         provenance = validate_formal_ad_provenance(
             workspace,
@@ -895,6 +902,7 @@ def _run_locked(
             all_pages=True,
             require_complete=True,
         )
+        source_hints = tuple(source_scan_report["scan_config"].get("discovery_literals", ()))
     except (OSError, ValueError) as error:
         provenance_issues.append(str(error))
     formal_uncertain = sorted(
@@ -1083,6 +1091,7 @@ def _run_locked(
         "complete": False,
     }
     residuals: list[dict[str, Any]] = []
+    independent = {"complete": False, "strong_count": 0, "hits": []}
     if not skip_residual_scan:
         residual_candidates, residual_summary = scan_candidates(
             after_text,
@@ -1100,6 +1109,10 @@ def _run_locked(
         residual_summary["strong_candidate_count"] = len(residuals)
         residual_summary["skipped"] = False
         residual_summary["complete"] = True
+        positioned = set()
+        if after_text == apply_output_text:
+            positioned = set(_structured_keep_authorizations(decisions, source_candidates, operations)[0])
+        independent = residual_audit.scan_lines(after_text, hints=source_hints, authorizations=positioned)
 
     checks = [
         {"name": "apply_binding", "passed": not binding_issues, "issues": binding_issues},
@@ -1162,13 +1175,18 @@ def _run_locked(
         {"name": "current_run_anomalies", "passed": not anomalies, "count": len(anomalies)},
         {
             "name": "complete_residual_scan",
-            "passed": not skip_residual_scan and bool(residual_summary.get("complete")),
+            "passed": not skip_residual_scan and bool(residual_summary.get("complete")) and independent["complete"],
             "skipped": skip_residual_scan,
         },
         {
             "name": "strong_residuals",
             "passed": not residuals,
             "count": len(residuals),
+        },
+        {
+            "name": "independent_strong_residuals",
+            "passed": independent["strong_count"] == 0,
+            "count": independent["strong_count"],
         },
         {"name": "risk_warnings", "passed": not warnings, "warnings": warnings},
     ]
@@ -1219,6 +1237,7 @@ def _run_locked(
         "anomaly_count": len(anomalies),
         "residual_scan": residual_summary,
         "residuals": residuals,
+        "independent_residual_scan": independent,
         "warnings": warnings,
         "checks": checks,
     }
@@ -1243,6 +1262,8 @@ def _run_locked(
                 "decision_sha256": decision_sha256,
                 "formal_run_id": provenance.get("formal_run_id"),
                 "formal_report_sha256": provenance.get("formal_report_sha256"),
+                "review_bundle_sha256": provenance.get("review_bundle_sha256"),
+                "independent_residual_sha256": scan_identity.canonical_json_sha256(independent),
                 "scan_id": provenance.get("scan_id"),
                 "candidate_set_sha256": provenance.get("candidate_set_sha256"),
                 **{
@@ -1277,6 +1298,7 @@ def _run_locked(
                         "decision_sha256": decision_sha256,
                         "formal_run_id": provenance.get("formal_run_id"),
                         "formal_report_sha256": provenance.get("formal_report_sha256"),
+                        "review_bundle_sha256": provenance.get("review_bundle_sha256"),
                         "scan_id": provenance.get("scan_id"),
                         "candidate_set_sha256": provenance.get("candidate_set_sha256"),
                         **{

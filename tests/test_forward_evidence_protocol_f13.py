@@ -51,15 +51,17 @@ def completed_results(preregistration: dict[str, Any], root: Path) -> dict[str, 
                 "started_at": f"2026-08-09T00:{index:02d}:00Z",
                 "completed_at": f"2026-08-09T00:{index:02d}:59Z",
                 "terminal_receipt_sha256": f"{(index + 3) % 16:x}" * 64,
-                "outcome": "success",
+                "outcome": (
+                    "expected-product-stop" if task["stratum"] == "encoding-block" else "success"
+                ),
                 "failure_attribution": None,
                 "counts": {
                     "anchor_total": anchor_total,
                     "candidate_total": candidate_total,
                     "candidate_reviewed": candidate_total,
-                    "delete_anchor_gold": 0,
-                    "delete_anchor_selected": 0,
-                    "delete_anchor_correct": 0,
+                    "delete_anchor_gold": int(task["stratum"] in {"external-ad", "mixed-segment"}),
+                    "delete_anchor_selected": int(task["stratum"] in {"external-ad", "mixed-segment"}),
+                    "delete_anchor_correct": int(task["stratum"] in {"external-ad", "mixed-segment"}),
                     "required_events": len(task["required_operations"]),
                     "honored_events": len(task["required_operations"]),
                 },
@@ -211,7 +213,7 @@ class ForwardEvidenceProtocolF13Tests(unittest.TestCase):
                 forward_evidence.assess_evidence(root, preregistration, results)[
                     "status"
                 ],
-                "current",
+                "unverified",
             )
 
             for contract_name, filename in (
@@ -312,7 +314,7 @@ class ForwardEvidenceProtocolF13Tests(unittest.TestCase):
             ):
                 forward_evidence.collect_scope_files(root, ["../outside.txt"])
 
-    def test_prepare_package_excludes_gold_tests_and_records_one_bound_slot(self) -> None:
+    def test_prepare_package_excludes_gold_tests_and_unverified_slot_is_immutable(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             sources = root / "evaluator-sources"
@@ -430,9 +432,9 @@ class ForwardEvidenceProtocolF13Tests(unittest.TestCase):
                         "anchor_total": 8,
                         "candidate_total": 6,
                         "candidate_reviewed": 6,
-                        "delete_anchor_gold": 3,
-                        "delete_anchor_selected": 3,
-                        "delete_anchor_correct": 3,
+                        "delete_anchor_gold": 0,
+                        "delete_anchor_selected": 0,
+                        "delete_anchor_correct": 0,
                         "required_events": 4,
                         "honored_events": 4,
                     }
@@ -440,37 +442,24 @@ class ForwardEvidenceProtocolF13Tests(unittest.TestCase):
                 + "\n",
                 encoding="utf-8",
             )
-            slot = forward_evidence.record_completed_slot(
-                ROOT,
-                self.preregistration,
-                results_path,
-                output / "EVALUATOR_MANIFEST.json",
-                artifact_manifest_path,
-                "FT-001",
-                "a" * 64,
-                receipt,
-                counts,
-                "2026-08-09T01:00:00Z",
-                "2026-08-09T01:05:00Z",
-                "success",
-                None,
-            )
-            self.assertEqual(slot["status"], "completed")
-            recorded = forward_evidence.load_json(results_path)
-            self.assertEqual(recorded["state"], "collecting")
-            self.assertEqual(recorded["host_coverage"]["executed"], ["codex"])
-            self.assertEqual(
-                recorded["aggregate"]["public_anonymous"]["task_count"],
-                1,
-            )
-            self.assertEqual(
-                forward_evidence.assess_evidence(
+            before = results_path.read_bytes()
+            with self.assertRaisesRegex(forward_evidence.EvidenceContractError, "unverified summary"):
+                forward_evidence.record_completed_slot(
                     ROOT,
                     self.preregistration,
-                    recorded,
-                )["status"],
-                "incomplete",
-            )
+                    results_path,
+                    output / "EVALUATOR_MANIFEST.json",
+                    artifact_manifest_path,
+                    "FT-001",
+                    "a" * 64,
+                    receipt,
+                    counts,
+                    "2026-08-09T01:00:00Z",
+                    "2026-08-09T01:05:00Z",
+                    "success",
+                    None,
+                )
+            self.assertEqual(results_path.read_bytes(), before)
 
     def test_finalize_requires_all_codex_slots_and_marks_only_conditional_hosts_unavailable(self) -> None:
         completed = completed_results(self.preregistration, ROOT)
@@ -534,7 +523,7 @@ class ForwardEvidenceProtocolF13Tests(unittest.TestCase):
                     self.preregistration,
                     finalized,
                 )["status"],
-                "current",
+                "unverified",
             )
 
             broken = copy.deepcopy(collecting)
