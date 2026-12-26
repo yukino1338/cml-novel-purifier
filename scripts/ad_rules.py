@@ -146,6 +146,9 @@ AUTHOR_NOTE_RE = re.compile(
 NAMED_SEARCH_RE = re.compile(
     r"(?:请搜索|搜(?:索)?)[「【\[](?P<bracket>[^」】\]\r\n]{2,24})[」】\]](?=继续看|阅读|获取|回复|[,，。！!]|$)"
     r"|请搜索(?P<name>[\u3400-\u9fff]{2,16}(?:书屋|书城|阅读|小说|书斋))(?=[,，。！!]|$)"
+    # Unknown and renamed sites require both a search directive and a reading action.
+    r"|请搜索[\u3400-\u9fffa-z0-9]{2,16}(?:书屋|书城|阅读|小说网?|中文网|书斋|书阁)"
+    r"(?=(?:继续看|阅读全文|获取(?:最新章节|后续|全文))[。!！]?(?:$|[】〕)\]]))"
 )
 CHANNEL_FOLLOW_RE = re.compile(r"关注(?:微信)?公众号[【「\[][^】」\]\r\n]{2,24}[】」\]]")
 REPLY_TO_READ_RE = re.compile(r"^(?:请)?(?:回复|发送)[\u3400-\u9fffA-Za-z0-9]{1,18}(?:领取|获取)(?:完整版|全文|后续|更新)[。！!]*$")

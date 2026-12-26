@@ -5,7 +5,7 @@
 ## 画像
 
 ```json
-{"schema":"cml.reply.v2","token":"当前令牌","action":"profile","references":["s1"],"profile":{"main_characters":["岑禾"],"genre":"悬疑","rename_verified":false}}
+{"schema":"cml.reply.v2","token":"当前令牌","action":"profile","references":["s1"],"profile":{"main_characters":["岑禾"],"genre":"悬疑","rename_verified":false},"discoveries":[]}
 ```
 
 `references` 指向任务抽样。画像只用当前任务 `profile_fields` 给出的字段和类型。地名用 `places`，组织用 `factions`，有意重复的叙事形式用 `legitimate_structures`，都是字符串数组。保护词须在所引样本中逐字出现。收到 `invalid_profile_fields` 时回到原工作区，核对字段后重交本页。未提炼到有用画像时提交空引用和空对象。故事简介和风格只概括证据支持的内容。
@@ -16,7 +16,9 @@
 {"schema":"cml.reply.v2","token":"当前令牌","action":"discover","items":[{"sample_id":"s1","literal":"青灯读书亭","kind":"named_destination","reason":"几处附记使用同一个完整去向。"}]}
 ```
 
-最多提交 16 条。短语逐字抄录同一样本中的连续 3 至 64 个字符，不跨行。类别可用 `named_destination`、`repeated_phrase`、`promotion_template`。程序将文字作为查找线索，随后逐处判断。收到 `residual_review` 时为当前列表逐项返回 `id`、`verdict` 和 `reason`，用本次令牌提交。独立复扫命中的线索进入新候选轮次。
+优先把示例中的 `items` 数组填进 `profile` 回复顶层的 `discoveries`，同份样本只读一次。省略这个字段才会单独派发 `discover`。最多提交 16 条。短语逐字抄录同一样本中的连续 3 至 64 个字符，不跨行。类别可用 `named_destination`、`repeated_phrase`、`promotion_template`。
+
+收到 `residual_review` 时先读 `readings`，必要时对 `r1` 等编号调用 `context`。逐项返回 `id`、`verdict` 和 `reason`。判断理由会随原稿中的对应位置进入后续主审，不能直接授权删除。复扫最多回到主审两轮。
 
 ## 逐处判断
 
@@ -29,7 +31,8 @@
 - `can_request_delete` 表示当前范围是否允许提删。`suggestion` 只是草稿。逐处读完，两侧能衔接且确认为站外推广或插入水印才判 `delete`。混排只删程序标记片段，用 `"scope":"only_segment","plan":"segment"`。
 - `layout_evidence=periodic_promotion` 表示不同文案指向同一站点，插入位置有固定行距规律。相同 `group_line` 的两行可能分别是邀请语和网址或联系方式。`chapter_stamp` 表示卷首有成对的下载地址，章尾在分隔线前重复出现域名或站名。结合每一处语境核验。站名若在回答提问、标明首发或充当证物，必须保护。不得仅凭标记或编号批量判删。
 - `uncertain` 的理由写明缺什么，例如在后文找不到引用落点。确认剧情时用 `keep`。仍有互相冲突的出现位置时先拆分。确实需要读者回答时带上 `"owner":"user"` 和可交给读者的具体问题。
-- `context --workspace ABS --task TOKEN --id AD-0001/2 --level paragraph` 取当前任务里第 2 处前后文。`chapter` 按本章范围分页。`related` 只用候选编号，返回同候选的出现位置。下一页传回执的 `next_cursor`。
+- 先看 `readings`。每段的 `targets` 指向其中的具体出现编号，`from` 和 `to` 仅表示该段内的字符区间，左闭右开。多处相邻命中会合并扩读。指明前后文怎样支持决定。发现引用、系统消息或证物时优先保护。当前令牌与扩读内容绑定，不能沿用旧回复。
+- `context --workspace ABS --task TOKEN --id AD-0001/2 --level paragraph` 取当前任务里第 2 处前后文。`chapter` 先给命中处附近，再向本章两侧分页。`related` 只用候选编号，返回同候选的出现位置。下一页传回执的 `next_cursor`。
 
 ```json
 {"schema":"cml.reply.v2","token":"当前令牌","action":"split","id":"AD-0001","groups":[["1","3"],["2"]]}
@@ -54,6 +57,12 @@
 - 导入读者的请求、或用 `resume --workspace ABS --retry-agent` 接续助手的未决判断后，只回答本次 `items`。沿用此前未受影响的判断。读者选择保留不得改删，暂不判断不得代选，读者请求删除时仍须核对证据。遇到 `review_request_pending`，先完成上一份请求。
 - 拟删不少于 512 字且占全文至少 2% 时，需要独立二审。横跨至少 20 章时也默认暂停。章数条件有两种窄例外。一是每章同一端、同一句、独立成行的低风险网址推广。二是程序从原文还原出的周期推广或章尾水印，至少 12 组，含换行少于全文 1%，每处判断可靠，整组位置与全部拟删范围完全一致。不可混入其他删除。文本、规则或判断有变须重算。
 - 暂停时先看 `receipt.reason.preview` 中的范围、比例、示例和未决数。发现误判才用 `resume --workspace ABS --recheck-deletions` 重新核对所有拟删项。结构检查不能代替独立二审。暂停没有解除时只报告实际原因。
+
+## 高风险独立复判试运行
+
+仅对 `second_review_required` 暂停，可以让宿主启动未见首轮结论的独立助手。执行 `second-review --workspace ABS --page 1`，只传出 `task`。每页最多 12 处，包括对照位置。第二位助手应依据原文逐处判断，按 `ids` 原序返回 `{"token":"本页令牌","items":[{"id":"AD-0001/1","verdict":"keep","reason":"上下文的具体证据"}]}`。可选结论为 `keep`、`delete`、`uncertain`。
+
+宿主用原命令加 `--input ABS` 提交，检查 `differences` 并处理后续页。只据分歧重新查证，禁止直接套用复判答案。当前试运行不证明助手独立性，`authorized` 始终为假，不改变终验权限。无法隔离时不得模拟二审。
 
 ## 受托边界
 

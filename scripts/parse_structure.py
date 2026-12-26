@@ -447,7 +447,8 @@ def parse(text: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     if confidence["level"] == "low":
         report["warnings"].append("low structure confidence")
     fallback_chunks: list[dict[str, Any]] = []
-    if confidence["level"] == "low" and len(text) >= FALLBACK_MIN_TEXT_LENGTH:
+    # Fallback locators cannot replace real chapter slices, even in a sparse book.
+    if not chapters and len(text) >= FALLBACK_MIN_TEXT_LENGTH:
         fallback_chunks = build_fallback_chunks(text)
         report["fallback_chunking"] = {
             "enabled": True,

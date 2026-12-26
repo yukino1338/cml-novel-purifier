@@ -8,9 +8,12 @@ from typing import Any
 
 import ad_watermarks
 from ad_rules import (
+    CHANNEL_FOLLOW_RE,
     EMAIL_RE,
+    GENERIC_DOMAIN_RE,
     NAMED_SEARCH_RE,
     READING_CODE_RE,
+    REPLY_TO_READ_RE,
     SOURCE_MARKER_RE,
     domain_tokens,
     fold_target_words,
@@ -67,7 +70,7 @@ SEGMENT_KEYS = frozenset(
     {"segment_id", "kind", "relative_start", "relative_end", "text_sha256"}
 )
 EDIT_BOUNDARY_KINDS = frozenset(
-    {"external_prefix", "external_suffix", "standalone_clause"}
+    {"external_prefix", "external_suffix", "standalone_clause", "bracketed_insertion"}
 )
 SEGMENT_KINDS = frozenset({"narrative", "external_ad"})
 SEGMENT_REVIEW_GUARDS = frozenset(
@@ -117,6 +120,35 @@ _CITATION_AFTER_RE = re.compile(
     r"^[ \t”」』。]*(?:\n[ \t]*){0,2}(?:这(?:张纸条|份证物|行字|条消息|段话|个链接)|"
     r"(?:他|她|众人)把(?:纸条|便签|告示|证物)|(?:顺着|循着)(?:这个|这条|纸条上的)?(?:链接|网址))"
 )
+_EVIDENCE_STATEMENT = (
+    r"(?:那|这)?(?:一)?(?:条|段|行|则|个)(?:站外)?(?:更新提示|广告|推广|网址|链接)"
+    r"[\s，,]{0,3}(?:就|正|竟|才|原来)?是(?:破案的|本案的|案中的)?(?:唯一|关键|重要)?(?:证物|证据|线索)"
+)
+_FORWARD_CITATION_RE = re.compile(r"(?:下面|接下来|下文|稍后)" + _EVIDENCE_STATEMENT)
+_BACK_CITATION_RE = re.compile(r"(?:刚才|方才|之前|前面|上面|先前|刚刚)" + _EVIDENCE_STATEMENT)
+_INVITATION_RE = re.compile(
+    r"(?:请访问|请搜索|请加入|请联系|(?:请)?关注(?:微信)?公众号|(?:全本|电子书|本书|txt)?下载地址)"
+)
+_AD_LEAD_RE = re.compile(
+    r"(?:作者(?:的话|有话说|推荐)[:：]?)?"
+    r"(?:站外(?:更新|下载|交流|阅读)?|(?:免费)?(?:txt|电子书|全本|本书)?下载|取信|手机用户)?"
+    r"(?:提示)?[0-9]{0,6}[:：]?"
+)
+_INLINE_STORY_RE = re.compile(
+    r"(?:系统(?:提示|通知|消息|公告|任务)|这行字|这句话|几个?字|这段话|这条消息|暗号|口令|抄了下来)"
+)
+_READING_LEAD_RE = re.compile(
+    r"(?:看见|看到|读到|念到|念出|写下|显示|弹出|跳出|点开|按下|输入|复制|任务是|[把将着的])了?\s*$"
+)
+_BRACKET_RE = re.compile(
+    r"【[^【】\n]{5,160}】|\[[^\[\]\n]{5,160}\]|（[^（）\n]{5,160}）|\([^()\n]{5,160}\)|〔[^〔〕\n]{5,160}〕"
+)
+_DOMAIN_WITH_PATH = rf"(?:https?://)?{GENERIC_DOMAIN_RE.pattern}(?:/[a-z0-9_/?=&.-]{{0,96}})?"
+_READ_ACTION = (
+    r"(?:获取(?:(?:后续|更新)(?:通知|章节|内容|提醒)?|全文|最新章节)|阅读全文(?:并获取更新(?:通知)?)?|查看最新章节)"
+)
+_INLINE_VISIT_RE = re.compile(rf"请访问{_DOMAIN_WITH_PATH}{_READ_ACTION}[。!]*")
+_INVITATION_END_RE = re.compile(rf"{_READ_ACTION}|下载地址[0-9]{{0,6}}:?{_DOMAIN_WITH_PATH}")
 
 
 def _is_lower_sha256(value: object) -> bool:
@@ -180,12 +212,25 @@ def story_context_conflict(source: str, start: int, end: int) -> bool:
     before = source[max(0, start - 160) : start]
     before = re.sub(r"(?:(?:\n[ \t]*){1,2})?$", "", before.rstrip(" \t"))
     after = source[end : end + 160]
-    # Match only directly adjacent citation text, through at most one blank line.
+    # Near cues need no explicit reference. At a distance require both direction
+    # and an explicit statement that the invitation is evidence, never a keyword alone.
     previous = before.rsplit("\n", 1)[-1].rstrip()
     return bool(
         _CITATION_BEFORE_RE.search(previous)
         or (previous.endswith(("：", ":")) and _SPEECH_LEAD.search(previous))
         or _CITATION_AFTER_RE.match(after)
+        or _distant_citation(source, start, end)
+    )
+
+
+def _distant_citation(source: str, start: int, end: int) -> bool:
+    """Search each bounded side only when an evidence word might be present."""
+    left, right = max(0, start - 1024), min(len(source), end + 1024)
+    return bool(
+        (source.find("证", left, start) >= 0 or source.find("线索", left, start) >= 0)
+        and _FORWARD_CITATION_RE.search(source, left, start)
+        or (source.find("证", end, right) >= 0 or source.find("线索", end, right) >= 0)
+        and _BACK_CITATION_RE.search(source, end, right)
     )
 
 
@@ -230,6 +275,26 @@ def _external_suffix_has_no_trailing_narrative(value: str) -> bool:
 def _has_unbound_clause(value: str) -> bool:
     """An invitation in one clause does not authorise deleting its neighbours."""
     folded = fold_target_words(normalize_match_text(value))
+    wrapped = _BRACKET_RE.fullmatch(folded.rstrip("。!"))
+    if wrapped:
+        folded = wrapped.group()[1:-1]
+    elif any(all(external_evidence(m.group()[1:-1])) for m in _BRACKET_RE.finditer(folded)):
+        return True  # The proposed deletion extends beyond the bracketed advertisement.
+    # A named search can itself be the subject of the sentence.
+    search = NAMED_SEARCH_RE.search(folded)
+    if search and folded.startswith("继续看", search.end()):
+        if _SUBSTANTIVE_RE.search(folded, search.end() + len("继续看")):
+            return True
+    # An unframed invitation inside a sentence never licenses removing the
+    # surrounding narrative, even if it happens to fit between two full stops.
+    cue = _INVITATION_RE.search(folded)
+    if cue and not SOURCE_MARKER_RE.search(folded):
+        lead = folded[:cue.start()]
+        if lead and not _AD_LEAD_RE.fullmatch(lead) and not _SEGMENT_PROMOTION_RE.match(lead):
+            return True
+        ending = _INVITATION_END_RE.search(folded, cue.start())
+        if ending and _SUBSTANTIVE_RE.match(folded, ending.end()):
+            return True
     clauses = [part for part in re.split(r"[。！？；，,;!]", folded) if _SUBSTANTIVE_RE.search(part)]
     if len(clauses) < 2:
         return False
@@ -249,8 +314,21 @@ def _starts_with_external_frame(value: str) -> bool:
     return not _substantive(leading) or label is not None
 
 
+def _inline_promotion(body: str) -> bool:
+    """Require a complete invitation inside one matched pair, not a substring."""
+    folded = fold_target_words(normalize_match_text(body))
+    if _INLINE_VISIT_RE.fullmatch(folded):
+        return True
+    folded = folded.removeprefix("全本无删减,")
+    search = NAMED_SEARCH_RE.match(folded)
+    if search and folded[search.end():].rstrip("。!") in {"继续看", "阅读全文", "获取最新章节"}:
+        return True
+    channel = CHANNEL_FOLLOW_RE.match(folded)
+    return bool(channel and REPLY_TO_READ_RE.fullmatch(folded[channel.end():].lstrip(",")))
+
+
 def propose_edit_segments(value: str) -> tuple[str, list[tuple[str, int, int]]] | None:
-    """Conservatively propose one of the three supported mixed-line shapes.
+    """Conservatively propose one supported mixed-line shape.
 
     The returned ranges cover ``value`` exactly.  No range returned here is an
     execution authority until it is bound into a validated scanner ledger plan.
@@ -265,6 +343,26 @@ def propose_edit_segments(value: str) -> tuple[str, list[tuple[str, int, int]]] 
     # fictional prefix with only the closing visit cue removed.  Narrative or
     # quoted uses still flow to the existing context guard before any mutation.
     if SOURCE_MARKER_RE.search(value):
+        return None
+
+    # Match on the raw parent. Normalization is for recognizing the body only,
+    # never for computing edit coordinates. Reject multiple possible insertions.
+    insert = None
+    for match in _BRACKET_RE.finditer(value):
+        if _inline_promotion(match.group()[1:-1]):
+            if insert is not None:
+                return None
+            insert = match
+    if insert and insert.start() and insert.end() < len(value):
+        left, right = insert.span()
+        if (
+            value[left-1].isalnum() and value[right].isalnum() and value[right] != "的"
+            and not _INLINE_STORY_RE.search(value) and not _READING_LEAD_RE.search(value, 0, left)
+            and safe_external_segment(insert.group())
+        ):
+            return "bracketed_insertion", [
+                ("narrative", 0, left), ("external_ad", left, right), ("narrative", right, len(value))
+            ]
         return None
 
     intent = _EDIT_CUE_RE.search(value)
@@ -589,6 +687,7 @@ def _validate_occurrence_plan(
         "external_prefix": ["external_ad", "narrative"],
         "external_suffix": ["narrative", "external_ad"],
         "standalone_clause": ["narrative", "external_ad", "narrative"],
+        "bracketed_insertion": ["narrative", "external_ad", "narrative"],
     }
     if kinds != expected_shapes[boundary_kind]:
         raise ValueError(f"{label}.segments do not match boundary_kind")
@@ -796,6 +895,8 @@ def delete_eligibility(
                 source_text is not None and story_context_conflict(source_text, start, end)
             ):
                 span_blockers.append("narrative_context")
+                if source_text is not None and _distant_citation(source_text, start, end):
+                    span_blockers.append("distant_narrative_context")
             target, promotion = external_evidence(fragment)
             unit = anchor.get("promotion_unit")
             mark = watermarks.get(start) if watermarks and type(start) is int else None

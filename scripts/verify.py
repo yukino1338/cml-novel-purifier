@@ -5,6 +5,9 @@ import hashlib
 import html
 import json
 import sys
+from bisect import bisect_right
+from collections import Counter
+from operator import itemgetter
 from pathlib import Path
 from typing import Any
 
@@ -29,12 +32,12 @@ import scan_identity
 from make_ad_decisions import load_current_ad_candidates, read_ads_scan_report
 from parse_structure import parse as parse_chapters
 from normalize_layout import normalize_text
-from scan_ads import scan_candidates
+from scan_ads import MAX_ANCHORS_PER_CANDIDATE, scan_candidates
 
 
 MUTATING_VERDICTS = {"delete"}
 MUTATING_ACTIONS = {"delete"}
-VERIFY_RULE_VERSION = "11"
+VERIFY_RULE_VERSION = "12"
 PROVENANCE_IDENTITY_FIELDS = (
     "scan_rule_pack_sha256",
     "draft_rule_pack_sha256",
@@ -202,7 +205,7 @@ def verify_decision_accounting(
         "missing_operation_anchor_ids": sorted(expected_anchor_set - operation_anchor_set),
         "unexpected_operation_anchor_ids": sorted(operation_anchor_set - expected_anchor_set),
         "duplicate_operation_anchor_ids": sorted(
-            {value for value in operation_anchor_ids if value and operation_anchor_ids.count(value) > 1}
+            value for value, count in Counter(operation_anchor_ids).items() if value and count > 1
         ),
         "missing_operation_candidate_ids": missing_candidates,
         "unexpected_operation_candidate_ids": unexpected_candidates,
@@ -359,154 +362,118 @@ def verify_segment_plan_replay(
     return issues
 
 
-def _mapped_occurrence(
-    anchor: dict[str, Any],
-    operations: list[dict[str, Any]],
-) -> tuple[int, int, str] | None:
-    start = anchor.get("offset")
-    end = anchor.get("end")
-    original = anchor.get("original")
-    if (
-        not isinstance(start, int)
-        or isinstance(start, bool)
-        or not isinstance(end, int)
-        or isinstance(end, bool)
-        or start < 0
-        or not isinstance(original, str)
-        or not original
-        or end != start + len(original)
-    ):
-        return None
+_Occurrence = tuple[int, int, str]
 
-    normalized_operations: list[tuple[int, int, str]] = []
+
+def _edit_index(operations: list[dict[str, Any]]) -> list[tuple[int, int, int]] | None:
+    """Index deletions by original end, storing start and cumulative length change."""
+    edits = []
     for operation in operations:
-        operation_start = operation.get("start")
-        operation_end = operation.get("end")
+        start = operation.get("start")
+        end = operation.get("end")
+        original = operation.get("original")
         replacement = operation.get("replacement")
-        operation_original = operation.get("original")
         if (
             operation.get("action") != "delete"
-            or not isinstance(operation_start, int)
-            or isinstance(operation_start, bool)
-            or not isinstance(operation_end, int)
-            or isinstance(operation_end, bool)
-            or operation_start < 0
-            or operation_end < operation_start
-            or not isinstance(operation_original, str)
-            or len(operation_original) != operation_end - operation_start
-            or not isinstance(replacement, str)
-            or replacement not in {"", "\n"}
+            or type(start) is not int or type(end) is not int or start < 0 or end <= start
+            or not isinstance(original, str) or len(original) != end - start
+            or replacement not in ("", "\n")
         ):
             return None
-        normalized_operations.append((operation_start, operation_end, replacement))
+        edits.append((end, start, len(replacement) - len(original)))
 
+    index = []
     shift = 0
-    previous_end = -1
-    for operation_start, operation_end, replacement in sorted(normalized_operations):
-        if operation_start < previous_end:
+    for end, start, delta in sorted(edits):
+        if index and start < index[-1][0]:
             return None
-        previous_end = operation_end
-        if operation_end <= start:
-            shift += len(replacement) - (operation_end - operation_start)
-        elif operation_start < end:
-            return None
+        shift += delta
+        index.append((end, start, shift))
+    return index
 
-    mapped_start = start + shift
+
+def _mapped_occurrence(
+    anchor: dict[str, Any], edits: list[tuple[int, int, int]],
+) -> _Occurrence | None:
+    start, end, original = anchor.get("offset"), anchor.get("end"), anchor.get("original")
+    if (
+        type(start) is not int or type(end) is not int or start < 0
+        or not isinstance(original, str) or not original or end != start + len(original)
+    ):
+        return None
+    n = bisect_right(edits, start, key=itemgetter(0))
+    if n < len(edits) and edits[n][1] < end:
+        return None
+    shift = edits[n - 1][2] if n else 0
+    return start + shift, end + shift, hashlib.sha256(original.encode("utf-8")).hexdigest()
+
+
+def _uncontested_evidence(decision: dict[str, Any]) -> bool:
+    evidence = decision.get("evidence")
     return (
-        mapped_start,
-        mapped_start + len(original),
-        hashlib.sha256(original.encode("utf-8")).hexdigest(),
+        isinstance(evidence, list) and bool(evidence) and not decision.get("promoted_from")
+        and all(isinstance(item, dict) and item.get("type") not in RESIDUAL_KEEP_CONFLICT_EVIDENCE for item in evidence)
     )
 
 
-def _structured_keep_authorizations(
+def _keep_authorizations(
     decisions: list[dict[str, Any]],
     source_candidates: list[dict[str, Any]],
     operations: list[dict[str, Any]],
-) -> tuple[dict[tuple[int, int, str], int], set[str]]:
-    source_by_id: dict[str, dict[str, Any]] = {}
-    duplicate_source_ids: set[str] = set()
-    for candidate in source_candidates:
-        candidate_id = candidate.get("candidate_id")
-        if not isinstance(candidate_id, str) or not candidate_id:
-            continue
-        if candidate_id in source_by_id:
-            duplicate_source_ids.add(candidate_id)
-        else:
-            source_by_id[candidate_id] = candidate
-
-    pending: list[tuple[str, list[str], list[tuple[int, int, str]]]] = []
-    anchor_id_counts: dict[str, int] = {}
-    invalid_basis_ids: set[str] = set()
+) -> tuple[set[_Occurrence], set[_Occurrence]]:
+    """The independent audit accepts only explicit, complete narrative keep bases."""
+    edits = _edit_index(operations)
+    if edits is None:
+        return set(), set()
+    source_by_id = {c["candidate_id"]: c for c in source_candidates if isinstance(c.get("candidate_id"), str)}
+    if len(source_by_id) != len(source_candidates):
+        return set(), set()
+    pending = []
+    anchor_counts: Counter[str] = Counter()
+    mapped_counts: Counter[_Occurrence] = Counter()
     for decision in decisions:
-        candidate_id = str(decision.get("candidate_id") or "")
-        if decision.get("verdict") != "keep" or "keep_basis" not in decision:
+        if decision.get("verdict") != "keep":
             continue
-        source = source_by_id.get(candidate_id)
-        if source is None or candidate_id in duplicate_source_ids:
-            invalid_basis_ids.add(candidate_id)
+        source = source_by_id.get(str(decision.get("candidate_id") or ""))
+        explicit = "keep_basis" in decision
+        if not source or not (explicit or _uncontested_evidence(decision)):
             continue
         try:
-            occurrences = ad_decision_policy.validate_candidate_occurrences(source)
-            basis = ad_decision_policy.normalize_keep_basis(
-                decision.get("keep_basis"),
-                source,
-            )
+            if explicit:
+                basis = ad_decision_policy.normalize_keep_basis(decision["keep_basis"], source)
+                occurrences = basis["reviewed_occurrences"]
+            else:
+                occurrences = ad_decision_policy.validate_candidate_occurrences(source)
         except ValueError:
-            invalid_basis_ids.add(candidate_id)
             continue
+        ids = [record["anchor_id"] for record in occurrences]
         if (
-            decision.get("candidate_fingerprint")
-            != source.get("candidate_fingerprint")
+            not source.get("candidate_fingerprint")
+            or decision.get("candidate_fingerprint") != source["candidate_fingerprint"]
             or decision.get("anchors_truncated") is not False
-            or decision.get("anchors_truncated") != source.get("anchors_truncated")
-            or decision.get("occurrence_count") != source.get("occurrence_count")
-            or decision.get("anchor_ids")
-            != [record["anchor_id"] for record in occurrences]
-            or decision.get("anchor_text_sha256s")
-            != [record["text_sha256"] for record in occurrences]
-            or basis.get("reviewed_occurrences") != occurrences
+            or source.get("anchors_truncated") is not False
+            or type(decision.get("occurrence_count")) is not int
+            or decision["occurrence_count"] != len(occurrences)
+            or decision.get("anchor_ids") != ids
+            or decision.get("anchor_text_sha256s") != [record["text_sha256"] for record in occurrences]
         ):
-            invalid_basis_ids.add(candidate_id)
             continue
+        mapped = [_mapped_occurrence(anchor, edits) for anchor in source["anchors"]]
+        if None in mapped:
+            continue
+        anchor_counts.update(ids)
+        mapped_counts.update(mapped)
+        pending.append((explicit, ids, mapped))
 
-        anchors = source.get("anchors")
-        if not isinstance(anchors, list):
-            invalid_basis_ids.add(candidate_id)
+    primary: set[_Occurrence] = set()
+    independent: set[_Occurrence] = set()
+    for explicit, ids, mapped in pending:
+        if any(anchor_counts[key] != 1 for key in ids) or any(mapped_counts[key] != 1 for key in mapped):
             continue
-        mapped = [_mapped_occurrence(anchor, operations) for anchor in anchors]
-        if any(item is None for item in mapped):
-            invalid_basis_ids.add(candidate_id)
-            continue
-        anchor_ids = [record["anchor_id"] for record in occurrences]
-        for anchor_id in anchor_ids:
-            anchor_id_counts[anchor_id] = anchor_id_counts.get(anchor_id, 0) + 1
-        pending.append(
-            (
-                candidate_id,
-                anchor_ids,
-                [item for item in mapped if item is not None],
-            )
-        )
-
-    mapped_counts: dict[tuple[int, int, str], int] = {}
-    for _, _, mapped in pending:
-        for occurrence in mapped:
-            mapped_counts[occurrence] = mapped_counts.get(occurrence, 0) + 1
-
-    authorizations: dict[tuple[int, int, str], int] = {}
-    for candidate_id, anchor_ids, mapped in pending:
-        if any(anchor_id_counts[anchor_id] != 1 for anchor_id in anchor_ids) or any(
-            mapped_counts[occurrence] != 1 for occurrence in mapped
-        ):
-            invalid_basis_ids.add(candidate_id)
-            continue
-        if len(set(mapped)) != len(mapped):
-            invalid_basis_ids.add(candidate_id)
-            continue
-        for occurrence in mapped:
-            authorizations[occurrence] = authorizations.get(occurrence, 0) + 1
-    return authorizations, invalid_basis_ids
+        primary.update(mapped)
+        if explicit:
+            independent.update(mapped)
+    return primary, independent
 
 
 def residual_records(
@@ -516,169 +483,77 @@ def residual_records(
     source_candidates: list[dict[str, Any]] | None = None,
     operations: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
+    allowed, _ = _keep_authorizations(decisions, source_candidates or [], operations or [])
+    return _residual_records(candidates, decisions, allowed, unpositioned=source_candidates is None)
+
+
+def _residual_records(
+    candidates: list[dict[str, Any]], decisions: list[dict[str, Any]],
+    allowed: set[_Occurrence], *, unpositioned: bool = False,
+) -> list[dict[str, Any]]:
     by_text_sha256: dict[str, dict[str, str]] = {}
-    formal_hash_counts: dict[str, dict[str, int]] = {}
-    suppressible_keep_ids: set[str] = set()
-    structured_basis_ids = {
-        str(decision.get("candidate_id") or "")
-        for decision in decisions
-        if "keep_basis" in decision
-    }
-    structured_authorizations, invalid_basis_ids = _structured_keep_authorizations(
-        decisions,
-        source_candidates or [],
-        operations or [],
-    )
+    legacy: Counter[str] = Counter()
+    blocked_hashes: set[str] = set()
     for decision in decisions:
         candidate_id = str(decision.get("candidate_id") or "")
         if not candidate_id:
             continue
         verdict = str(decision.get("verdict") or "")
-        evidence = decision.get("evidence")
-        has_bound_evidence = isinstance(evidence, list) and bool(evidence)
-        stored_hashes = decision.get("anchor_text_sha256s")
-        valid_stored_hashes = (
-            [
-                value
-                for value in stored_hashes
-                if isinstance(value, str)
-                and len(value) == 64
-                and all(character in "0123456789abcdef" for character in value)
-            ]
-            if isinstance(stored_hashes, list)
-            else []
-        )
-        anchor_ids = decision.get("anchor_ids")
-        hash_binding_complete = (
-            isinstance(stored_hashes, list)
-            and bool(stored_hashes)
-            and len(valid_stored_hashes) == len(stored_hashes)
-            and isinstance(anchor_ids, list)
-            and len(anchor_ids) == len(stored_hashes)
-            and all(isinstance(value, str) and value for value in anchor_ids)
-        )
-        has_delete_conflict = bool(decision.get("promoted_from")) or (
-            isinstance(evidence, list)
-            and any(
-                isinstance(item, dict)
-                and item.get("type") in RESIDUAL_KEEP_CONFLICT_EVIDENCE
-                for item in evidence
-            )
-        )
+        stored = decision.get("anchor_text_sha256s")
+        ids = decision.get("anchor_ids")
+        hashes = [h for h in stored if isinstance(h, str)] if isinstance(stored, list) else []
+        # Preserve the summary-only helper API for old, unpositioned reports.
+        # Production verification always supplies source candidates and exact spans.
         if (
-            verdict == "keep"
-            and decision.get("anchors_truncated") is False
-            and hash_binding_complete
-            and candidate_id not in invalid_basis_ids
-            and (has_bound_evidence or "keep_basis" in decision)
-            and (
-                not has_delete_conflict
-                or "keep_basis" in decision
-            )
+            unpositioned and verdict == "keep" and "keep_basis" not in decision
+            and decision.get("anchors_truncated") is False and _uncontested_evidence(decision)
+            and hashes and hashes == stored and isinstance(ids, list) and len(ids) == len(hashes)
+            and all(isinstance(k, str) and k for k in ids) and len(set(ids)) == len(ids)
         ):
-            suppressible_keep_ids.add(candidate_id)
-        text_hashes = list(valid_stored_hashes)
+            legacy.update(hashes)
+        else:
+            blocked_hashes.update(hashes)
         anchors = decision.get("anchors")
-        if not text_hashes and isinstance(anchors, list):
-            for anchor in anchors:
-                if not isinstance(anchor, dict):
-                    continue
-                original = anchor.get("original")
-                if isinstance(original, str) and original:
-                    text_hashes.append(
-                        hashlib.sha256(original.encode("utf-8")).hexdigest()
-                    )
-        for text_hash in text_hashes:
+        if not hashes and isinstance(anchors, list):
+            hashes = [
+                hashlib.sha256(a["original"].encode("utf-8")).hexdigest()
+                for a in anchors if isinstance(a, dict) and isinstance(a.get("original"), str) and a["original"]
+            ]
+        for text_hash in hashes:
             by_text_sha256.setdefault(text_hash, {})[candidate_id] = verdict
-            counts = formal_hash_counts.setdefault(text_hash, {})
-            counts[candidate_id] = counts.get(candidate_id, 0) + 1
 
     records: list[dict[str, Any]] = []
     for candidate in candidates:
         if candidate.get("priority") != "high" and candidate.get("risk_hint") != "low":
             continue
-        residual_hash_counts: dict[str, int] = {}
         anchors = candidate.get("anchors")
-        if isinstance(anchors, list):
-            for anchor in anchors:
-                if not isinstance(anchor, dict):
-                    continue
-                original = anchor.get("original")
-                if isinstance(original, str) and original:
-                    text_hash = hashlib.sha256(original.encode("utf-8")).hexdigest()
-                    residual_hash_counts[text_hash] = (
-                        residual_hash_counts.get(text_hash, 0) + 1
-                    )
+        if not isinstance(anchors, list):
+            anchors = []
+        occurrences = [_mapped_occurrence(a, []) for a in anchors if isinstance(a, dict)]
+        count = candidate.get("occurrence_count")
+        complete = (
+            candidate.get("anchors_truncated") is False
+            and type(count) is int and count > 0 and count == len(anchors) == len(occurrences)
+        )
+        if complete and len(set(occurrences)) == count and allowed.issuperset(occurrences):
+            allowed.difference_update(occurrences)
+            continue
+        residual_hashes = Counter(
+            hashlib.sha256(a["original"].encode("utf-8")).hexdigest()
+            for a in anchors if isinstance(a, dict) and isinstance(a.get("original"), str) and a["original"]
+        )
+        if (
+            complete and unpositioned and all("offset" not in a and "end" not in a for a in anchors)
+            and residual_hashes.total() == count and blocked_hashes.isdisjoint(residual_hashes)
+            and legacy >= residual_hashes
+        ):
+            legacy.subtract(residual_hashes)
+            continue
         matched = {
             candidate_id: verdict
-            for text_hash in residual_hash_counts
+            for text_hash in residual_hashes
             for candidate_id, verdict in by_text_sha256.get(text_hash, {}).items()
         }
-        occurrence_count = candidate.get("occurrence_count")
-        complete_residual_anchors = (
-            candidate.get("anchors_truncated") is False
-            and isinstance(occurrence_count, int)
-            and not isinstance(occurrence_count, bool)
-            and occurrence_count == sum(residual_hash_counts.values())
-        )
-        structured_matches: list[tuple[int, int, str]] = []
-        structured_complete = complete_residual_anchors and bool(residual_hash_counts)
-        if structured_complete and isinstance(anchors, list):
-            for anchor in anchors:
-                if not isinstance(anchor, dict):
-                    structured_complete = False
-                    break
-                offset = anchor.get("offset")
-                end = anchor.get("end")
-                original = anchor.get("original")
-                if (
-                    not isinstance(offset, int)
-                    or isinstance(offset, bool)
-                    or not isinstance(end, int)
-                    or isinstance(end, bool)
-                    or not isinstance(original, str)
-                    or not original
-                    or end != offset + len(original)
-                ):
-                    structured_complete = False
-                    break
-                occurrence = (
-                    offset,
-                    end,
-                    hashlib.sha256(original.encode("utf-8")).hexdigest(),
-                )
-                if structured_authorizations.get(occurrence, 0) <= structured_matches.count(
-                    occurrence
-                ):
-                    structured_complete = False
-                    break
-                structured_matches.append(occurrence)
-
-        evidence_complete = complete_residual_anchors and bool(
-            residual_hash_counts
-        ) and all(
-            text_hash in by_text_sha256
-            and by_text_sha256[text_hash]
-            and all(
-                verdict == "keep"
-                and candidate_id in suppressible_keep_ids
-                and candidate_id not in structured_basis_ids
-                for candidate_id, verdict in by_text_sha256[text_hash].items()
-            )
-            and sum(
-                formal_hash_counts[text_hash].get(candidate_id, 0)
-                for candidate_id in by_text_sha256[text_hash]
-                if candidate_id in suppressible_keep_ids
-            )
-            >= residual_count
-            for text_hash, residual_count in residual_hash_counts.items()
-        )
-        fully_reviewed_keep = structured_complete or evidence_complete
-        if fully_reviewed_keep:
-            if structured_complete:
-                for occurrence in structured_matches:
-                    structured_authorizations[occurrence] -= 1
-            continue
         record = {
             "scan_candidate_id": candidate.get("candidate_id"),
             "matched_formal_candidate_ids": sorted(matched),
@@ -1097,21 +972,20 @@ def _run_locked(
             after_text,
             after_chapters["chapters"],
             max_candidates=300,
+            max_anchors=MAX_ANCHORS_PER_CANDIDATE,
         )
-        residuals = residual_records(
-            residual_candidates,
-            decisions,
-            source_candidates=source_candidates,
-            operations=operations,
-        )
+        allowed, positioned = _keep_authorizations(decisions, source_candidates, operations)
+        residuals = _residual_records(residual_candidates, decisions, allowed)
         residual_summary["candidate_count"] = len(residual_candidates)
         residual_summary["total_candidate_count"] = len(residual_candidates)
         residual_summary["strong_candidate_count"] = len(residuals)
         residual_summary["skipped"] = False
-        residual_summary["complete"] = True
-        positioned = set()
-        if after_text == apply_output_text:
-            positioned = set(_structured_keep_authorizations(decisions, source_candidates, operations)[0])
+        residual_summary["truncated_candidates"] = [
+            item["candidate_id"] for item in residual_candidates if item["anchors_truncated"]
+        ]
+        residual_summary["complete"] = not residual_summary["truncated_candidates"]
+        if after_text != apply_output_text:
+            positioned = set()
         independent = residual_audit.scan_lines(after_text, hints=source_hints, authorizations=positioned)
 
     checks = [
@@ -1193,7 +1067,7 @@ def _run_locked(
     blocking_checks = [
         check
         for check in checks
-        if check["name"] != "complete_residual_scan" and not check.get("passed")
+        if not check.get("passed") and not (skip_residual_scan and check["name"] == "complete_residual_scan")
     ]
     if blocking_checks:
         status = "blocked"

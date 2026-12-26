@@ -765,12 +765,19 @@ def validate_current_draft_provenance(
                 raise ValueError("current Agent review manifest hash is stale")
             expected_stage_artifacts.add(review_manifest_relative)
             review_paths = [(review_manifest_relative, review_manifest_path, review_manifest_sha256)]
+            page_hashes = {}
             for entry in declared_pages:
                 page_value = entry.get("file") if isinstance(entry, dict) else None
                 page_sha256 = entry.get("sha256") if isinstance(entry, dict) else None
                 if not isinstance(page_value, str) or not page_value or not _sha256(page_sha256):
                     raise ValueError("current Agent review manifest page is invalid")
-                page_path = resolve_in_workspace(workspace, page_value, role="read")
+                if page_value in page_hashes:
+                    raise ValueError("current Agent review manifest page is duplicated")
+                page_hashes[page_value] = page_sha256
+            # Check the signed workspace once, then verify each page's own bytes and ownership.
+            _, page_paths, _ = resolve_workspace_paths(workspace, reads={name: name for name in page_hashes})
+            for page_value, page_path in page_paths.items():
+                page_sha256 = page_hashes[page_value]
                 page_relative = page_path.relative_to(workspace).as_posix()
                 if not page_path.is_file() or sha256_file(page_path) != page_sha256:
                     raise ValueError("current Agent review projection page is stale")

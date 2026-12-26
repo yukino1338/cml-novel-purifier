@@ -60,7 +60,9 @@ def choose(
     frozen_schedule: list[dict[str, Any]], observations: dict[str, dict[str, Any]], budgets: dict[str, float],
 ) -> dict[str, Any]:
     """Choose after all 18 slots are scored, with both tasks equally weighted."""
-    if len(frozen_schedule) != 18 or {row["slot_id"] for row in frozen_schedule} != set(observations):
+    if (frozen_schedule != schedule() or len(observations) != 18
+            or any(type(row["repeat"]) is not int for row in frozen_schedule)
+            or {row["slot_id"] for row in frozen_schedule} != set(observations)):
         raise ValueError("all 18 slots must be observed before selection")
     scores = {row["slot_id"]: score(observations[row["slot_id"]], budgets) for row in frozen_schedule}
     medians = {}

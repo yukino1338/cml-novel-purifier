@@ -38,6 +38,24 @@ class AblationV2Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "checkpoint"):
             score(observation, self.budgets)
 
+    def test_missing_repeat_relabel_and_order_drift_are_rejected_before_scoring(self) -> None:
+        for change in ("duplicate", "repeat", "bool", "order", "foreign"):
+            slots = schedule()
+            row = slots[0]
+            if change == "duplicate":
+                index = next(i for i, slot in enumerate(slots) if i and
+                             (slot["task"], slot["condition"]) == (row["task"], row["condition"]))
+                slots[index] = row.copy()
+            elif change == "order":
+                slots[0], slots[1] = slots[1], slots[0]
+            elif change == "foreign":
+                row["slot_id"] = "other"
+            else:
+                row["repeat"] = True if change == "bool" else 2
+            obs = {entry["slot_id"]: {"state": "failed"} for entry in slots}
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "all 18"):
+                choose(slots, obs, self.budgets)
+
     def test_rejects_leak_and_vetoes_condition_even_if_other_slots_are_good(self) -> None:
         observations = self.observations()
         entry = next(row for row in schedule() if row["condition"] == "C")
