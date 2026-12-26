@@ -1,6 +1,6 @@
 # 中文小说去广告 · Novel Purifier
 
-[![CI](https://github.com/yukino1338/cml-novel-purifier/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/yukino1338/cml-novel-purifier/actions/workflows/ci.yml)　[下载最新版本](https://github.com/yukino1338/cml-novel-purifier/releases/latest) · [工作原理](#给-agent-和开发者)
+[![CI](https://github.com/yukino1338/cml-novel-purifier/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/yukino1338/cml-novel-purifier/actions/workflows/ci.yml)　[下载最新版本](https://github.com/yukino1338/cml-novel-purifier/releases/latest) · [56 秒演示（MP4）](https://github.com/yukino1338/cml-novel-purifier/releases/download/v0.3.0/novel-purifier-demo.mp4) · [工作原理](#给-agent-和开发者)
 
 **给 AI 一本 TXT，拿回一份可以直接读的清洗稿。** 助手逐处核对广告和水印，本地脚本只改证据充分的位置。保留原书、分段和作者原话。默认由助手完成判断，你不用翻几百条疑似广告。
 
